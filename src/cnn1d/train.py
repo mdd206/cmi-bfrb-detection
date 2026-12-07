@@ -200,9 +200,7 @@ def run_cv(df, folds, cfg):
     if cfg["holdout"]:
         test_score = competition_score(test["gesture"], [gestures[i] for i in test_probs.argmax(axis=1)])
         log.info(f"Holdout: score {test_score[0]:.4f} (binary {test_score[1]:.4f}, macro {test_score[2]:.4f})")
-    oof_df = pd.DataFrame({"sequence_id": dev["sequence_id"], "fold": fold_ids,
-                           "gesture": dev["gesture"], "pred": [gestures[i] for i in oof]})
-    return summary, pd.DataFrame(histories), oof_df, oof_probs, test_probs
+    return summary, pd.DataFrame(histories), oof_probs, test_probs
 
 
 def main():
@@ -228,7 +226,7 @@ def main():
     parser.add_argument("--cosine", action="store_true")
     # only for the final, chosen config: score the untouched test subjects once
     parser.add_argument("--holdout", action="store_true")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 0, 1])
     parser.add_argument("--name", default="cnn1d")
     cfg = vars(parser.parse_args())
 
@@ -242,17 +240,44 @@ def main():
 
     train, demo, folds = load_data(ROOT)
     df = preprocess(train, demo, cfg["quat_sign"])
-    summary, history, oof, oof_probs, test_probs = run_cv(df, folds, cfg)
+
+    summaries, histories, oof_probs, test_probs = [], [], [], []
+    for seed in cfg["seeds"]:
+        log.info(f"===== Seed {seed}")
+        summary, history, seed_oof, seed_test = run_cv(df, folds, {**cfg, "seed": seed})
+        summaries.append(summary.assign(seed=seed))
+        histories.append(history.assign(seed=seed))
+        oof_probs.append(seed_oof)
+        test_probs.append(seed_test)
+
+    # final result: average over seeds
+    dev = folds[folds["split"] == "train"].reset_index(drop=True)
+    test = folds[folds["split"] == "test"].reset_index(drop=True)
+    gestures = sorted(dev["gesture"].unique())
+    seed_cv = [s["val_score"].mean() for s in summaries]
+    log.info(f"CV val score per seed: {', '.join(f'{s:.4f}' for s in seed_cv)}"
+             f" | mean of {len(seed_cv)} seeds: {np.mean(seed_cv):.4f}")
+    oof_probs = np.mean(oof_probs, axis=0)
+    oof_pred = [gestures[i] for i in oof_probs.argmax(axis=1)]
+    score = competition_score(dev["gesture"], oof_pred)
+    log.info(f"OOF ensemble of {len(seed_cv)} seeds: score {score[0]:.4f}"
+             f" (binary {score[1]:.4f}, macro {score[2]:.4f})")
+    if cfg["holdout"]:
+        test_probs = np.mean(test_probs, axis=0)
+        score = competition_score(test["gesture"], [gestures[i] for i in test_probs.argmax(axis=1)])
+        log.info(f"Holdout ensemble of {len(seed_cv)} seeds: score {score[0]:.4f}"
+                 f" (binary {score[1]:.4f}, macro {score[2]:.4f})")
 
     cfg_cols = {key: str(v) for key, v in cfg.items()}
-    summary.assign(**cfg_cols).to_csv(f"{prefix}_summary.csv", index=False)
-    history.assign(**cfg_cols).to_csv(f"{prefix}_history.csv", index=False)
-    oof.to_csv(f"{prefix}_oof.csv", index=False)
-    # probabilities, for averaging several runs in ensemble.py
+    pd.concat(summaries).assign(**cfg_cols).to_csv(f"{prefix}_summary.csv", index=False)
+    pd.concat(histories).assign(**cfg_cols).to_csv(f"{prefix}_history.csv", index=False)
+    pd.DataFrame({"sequence_id": dev["sequence_id"], "fold": dev["fold"], "gesture": dev["gesture"],
+                  "pred": oof_pred}).to_csv(f"{prefix}_oof.csv", index=False)
+    # seed-averaged probabilities, for combining with other models
     np.save(f"{prefix}_oof_probs.npy", oof_probs)
     if cfg["holdout"]:
         np.save(f"{prefix}_test_probs.npy", test_probs)
-    log.info(f"Saved {prefix}.log, _summary.csv, _history.csv, _oof.csv")
+    log.info(f"Saved {prefix}.log, _summary.csv, _history.csv, _oof.csv, _oof_probs.npy")
 
 
 if __name__ == "__main__":
