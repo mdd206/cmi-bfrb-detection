@@ -16,7 +16,7 @@
 ## 3. Bảng đặc trưng IMU (Ngày 1–2)
 
 - **Script tạo bảng:** `src/tree/build_features.py` (đọc từ `data/processed/train.parquet` sau khi chạy `python src/preprocess.py`).
-- **Đầu ra:** `data/processed/imu_tabular.parquet` — kích thước **8.151 dòng × 473 cột** (`sequence_id` duy nhất, `0 NaN`, `0 Inf`, kiểu `float32`).
+- **Đầu ra:** `data/processed/imu_tabular.parquet` có **8.151 dòng × 473 cột**, với `sequence_id` duy nhất và `0 NaN`, `0 Inf`. Các đặc trưng liên tục dùng `float32`.
 - **Thống nhất cho Huy (Logistic Regression):** đọc `data/processed/imu_tabular.parquet`, nối với `folds/folds.csv` theo `sequence_id`.
 
 ### Cấu trúc 5 nhóm đặc trưng trong bảng
@@ -24,12 +24,49 @@
 1. **Siêu dữ liệu chuỗi (2 cột):** `seq_len` (độ dài chuỗi), `rot_missing` (cờ thiếu quaternion).
 2. **Thống kê toàn chuỗi (`full_*`, 200 cột):** `mean, std, min, q25, q50, q75, max, iqr` cho toàn bộ 25 kênh IMU theo bước thời gian (`lin_acc_x/y/z/mag`, `grav_x/y/z`, `angvel_x/y/z/mag`, `acc_*`, `rot_*` và góc Euler).
 3. **Thống kê đoạn cuối chuỗi (`tail32_*`, `tail16_*`, 190 cột):**
-   - *Lý do:* từ EDA tổng quan, pha `Gesture` luôn nằm ở cuối chuỗi (trung vị 31 bước). Thống kê riêng trên 32 bước cuối (`tail32`) và 16 bước cuối (`tail16`) giúp mô hình cây tách riêng hành vi chính khỏi pha đưa tay.
+   - *Lý do:* trong dữ liệu train, 8.150/8.151 chuỗi kết thúc bằng một đoạn `Gesture` liền mạch, với độ dài trung vị 31 mẫu. Chuỗi còn lại chỉ có `Transition`. Cửa sổ `tail32` tập trung vào đoạn thực hiện cử chỉ, còn `tail16` tập trung vào phần cuối của đoạn đó. Code luôn lấy theo vị trí mẫu và có thể chạy khi thiếu nhãn `phase`.
 4. **Chuyển dịch đầu–cuối (`delta_tail_head_*`, 14 cột):** hiệu trung bình giữa `tail32` và phần đầu chuỗi trước 32 bước cuối (đo sự thay đổi tư thế khi tay tiến tới vị trí mục tiêu).
 5. **Động lực nhịp & tương quan đa trục trên `tail32` (34 cột):**
    - Tần suất đổi dấu quanh trung bình (`tail32_zcr_*`) cho `lin_acc_x/y/z` và `angvel_x/y/z` (đo nhịp rung/gãi qua lại).
    - Phổ tần số FFT (`tail32_fft_domfreq_*`, tỷ trọng năng lượng dải thấp/trung/cao `low/mid/high`) cho `angvel_mag`, `lin_acc_mag`, `acc_dyn_mag`.
    - Tỷ trọng năng lượng từng trục (`tail32_eratio_*`) và tương quan cặp trục (`tail32_corr_*`) cho `angvel`, `lin_acc`, `grav`.
+
+### Ý nghĩa vật lý và kiểm tra tín hiệu IMU
+
+#### Gia tốc kế và cách tách thành phần trọng lực
+
+Helios xuất ba kênh gia tốc `acc_x/y/z` theo trục của thiết bị, đơn vị m/s², và quaternion `rot_w/x/y/z` biểu diễn tư thế 3D. Gia tốc kế đo lực riêng trên một đơn vị khối lượng. Khi đồng hồ nằm yên trên bàn, mặt bàn đỡ nó và cảm biến vẫn đọc một vectơ có độ lớn gần 9,81 m/s². Tài liệu BNO08X phân biệt đầu ra gia tốc kế còn thành phần này và đầu ra gia tốc tuyến tính đã tách nó. Mô tả cột của CMI dùng tên *linear acceleration*, nên cần kiểm tra chính giá trị trong CSV trước khi chọn công thức. [Mô tả dữ liệu CMI](https://www.kaggle.com/competitions/cmi-detect-behavior-with-sensor-data/data) · [Datasheet BNO08X, mục 2.1.1](https://www.ceva-ip.com/wp-content/uploads/BNO080_085-Datasheet.pdf#page=30)
+
+Gọi `R(q)` là phép quay từ hệ trục đồng hồ sang hệ quy chiếu có trục đứng hướng lên. Phản ứng đo được khi đứng yên trong hệ quy chiếu đó có vectơ `b_W = (0, 0, 9.81)` m/s². Code dùng phép quay nghịch đảo để biểu diễn vectơ này trên các trục đồng hồ, `b_S = R(q)ᵀ b_W`, rồi tính `lin_acc = acc − b_S`. Ví dụ, khi đồng hồ được giữ yên ở tư thế lệch 90° quanh trục x, vectơ `(0, 0, 9.81)` được biểu diễn thành `(0, 9.81, 0)` trên đồng hồ. Thành phần nổi trội chuyển sang trục y, còn `lin_acc` lý tưởng vẫn bằng 0. Cột `grav_x/y/z` dùng cùng phép chiếu với vectơ đơn vị để mô tả độ nghiêng. Quay quanh phương đứng giữ vectơ này như cũ. [Code xử lý IMU](../../src/features_imu.py) · [Phép quay nghịch đảo trong SciPy](https://docs.scipy.org/doc/scipy/reference/generated/scipy.spatial.transform.Rotation.apply.html)
+
+**Kiểm tra trên dữ liệu gốc.** Chọn các hàng có đủ gia tốc và quaternion hợp lệ trong `data/raw/train.csv`, trước khi chuẩn hóa tay trái. So trung vị độ lớn gia tốc gốc với trung vị độ lớn phần dư khi trừ vectơ 9,81 đã quay. Nhãn `Hand at target location` dùng để chọn đoạn tay giữ ở vị trí đích cho phép kiểm tra.
+
+| Đoạn ghi | Số mẫu hợp lệ | Gia tốc gốc (m/s²) | Phần dư dùng phép quay nghịch đảo (m/s²) | Phần dư dùng phép quay thuận (m/s²) |
+|---|---:|---:|---:|---:|
+| Tay giữ tại vị trí đích | 94.576 | 9,92 | **0,33** | 8,45 |
+| Thực hiện cử chỉ | 254.179 | 9,94 | **0,97** | 8,79 |
+
+Ở đoạn tay giữ tại đích, đổi dấu vectơ cần trừ làm phần dư tăng lên 19,72 m/s². Kết quả ủng hộ việc coi `acc_*` trong tập này còn thành phần do trọng lực và chọn phép quay nghịch đảo với dấu hiện tại. Phần dư cũng chịu ảnh hưởng của nhiễu, lệch chuẩn và sai số tư thế. Ví dụ, khi đồng hồ đứng yên, sai số nghiêng 5° tạo chênh lệch giữa hai vectơ độ dài 9,81 m/s² bằng `2 × 9,81 × sin(2,5°)`, tức khoảng 0,85 m/s².
+
+#### Tư thế, quay tương đối và chuẩn hóa tay đeo
+
+- **Quaternion và góc Euler.** Code chuẩn hóa quaternion về độ dài 1 và đổi thứ tự từ `(w, x, y, z)` sang `(x, y, z, w)` khi gọi SciPy. Hai vectơ `q` và `−q` biểu diễn cùng một tư thế. Trong 563.152 cặp mẫu liên tiếp có quaternion hợp lệ, 13.644 cặp có tích vô hướng âm. Lấy hiệu trực tiếp từng thành phần có thể tạo bước nhảy khi biểu diễn đổi dấu. Các cột `rot_roll/pitch/yaw` biểu diễn cùng tư thế bằng góc Euler ZYX, đơn vị rad. Roll và yaw có điểm quấn ở ±π, còn gần pitch ±π/2 thì roll và yaw mất tính xác định riêng. Tư thế tuyệt đối còn phụ thuộc hướng của người đeo và cách đeo đồng hồ, nên diễn giải kết quả theo hệ trục của thiết bị. [Quaternion trong SciPy](https://docs.scipy.org/doc/scipy/reference/generated/scipy.spatial.transform.Rotation.from_quat.html) · [Góc Euler trong SciPy](https://docs.scipy.org/doc/scipy/reference/generated/scipy.spatial.transform.Rotation.as_euler.html)
+- **Quay giữa hai mẫu.** `angvel_x/y/z` là vectơ quay suy ra từ `R(q_trước)ᵀ R(q_sau)`, biểu diễn trục quay trong hệ đồng hồ ở mẫu trước. Độ dài `angvel_mag` là góc quay ngắn nhất giữa hai tư thế. `rot_ang_vel` tính cùng độ lớn trên các cặp quaternion hợp lệ bằng `2 arccos(|q_trước · q_sau|)`. Với pipeline này, tên `angvel` biểu thị gia số góc tính bằng rad mỗi bước. Muốn ước lượng tốc độ góc trung bình bằng rad/s cần chia cho khoảng thời gian giữa hai mẫu. Mẫu đầu chuỗi có gia số bằng 0 theo quy ước. [Code xử lý IMU](../../src/features_imu.py) · [Vectơ quay trong SciPy](https://docs.scipy.org/doc/scipy/reference/generated/scipy.spatial.transform.Rotation.as_rotvec.html)
+- **Chuẩn hóa tay trái.** Code phản xạ qua mặt phẳng YZ, với ma trận `M = diag(−1, 1, 1)`. Gia tốc đổi theo `acc' = M acc`, còn tư thế đổi theo `R' = M R M`, tương đương quaternion `(w, x, −y, −z)`. Phép phản xạ giữ độ lớn gia tốc và góc quay, đồng thời đổi các hướng cần thiết theo quy ước tay đeo. Việc gán trục cho các chuyển động giải phẫu như sấp/ngửa cẳng tay cần biết cách gắn đồng hồ trên cổ tay. [Code làm sạch IMU](../../src/preprocess.py)
+- **Định hướng bị thiếu.** CSV train có 3.692 hàng thiếu quaternion, thuộc 50 chuỗi thiếu định hướng toàn bộ. Code điền quaternion để phép tính luôn có đầu vào, đồng thời đặt `lin_acc`, `grav` và `angvel` về 0 tại các hàng bị thiếu. Giá trị 0 ở các hàng đó là quy ước điền khuyết. Trong bảng cho RF/GB, `rot_missing` đánh dấu chuỗi có ít nhất một mẫu thiếu. Góc Euler và `rot_ang_vel` vẫn được tính từ quaternion đã điền. [Code làm sạch IMU](../../src/preprocess.py) · [Code xử lý IMU](../../src/features_imu.py) · [Code tạo bảng IMU](../../src/tree/build_features.py)
+
+#### Dao động và giới hạn khi đọc các đặc trưng
+
+| Nhóm | Cách đọc trong báo cáo |
+|---|---|
+| `acc_mag`, `lin_acc_mag` | Đều là độ lớn vectơ gia tốc, đơn vị m/s². `acc_mag` giữ thành phần do trọng lực. `lin_acc_mag` lấy độ lớn sau khi trừ vectơ nền. Độ lớn vẫn như cũ khi chỉ đổi hệ trục trực chuẩn. |
+| `acc_pitch`, `acc_roll` | Góc nghiêng biểu kiến tính từ tỷ lệ giữa các thành phần gia tốc. Phương trọng lực chi phối khi tay giữ yên hoặc chuyển động chậm. Lúc tay tăng tốc, gia tốc chuyển động làm lệch ước lượng nghiêng. |
+| `acc_jerk` | Độ lớn sai phân gia tốc của hai mẫu liên tiếp, đơn vị m/s². Jerk vật lý là đạo hàm theo thời gian, đơn vị m/s³. Tính jerk theo nghĩa đó cần khoảng lấy mẫu và quy các vectơ gia tốc về cùng hệ trục. |
+| `acc_mag_roll_*_5`, `acc_dyn_mag` | Trung bình và độ lệch chuẩn trong cửa sổ 5 mẫu phản ánh mức biến động cục bộ. `acc_dyn_mag` là độ lớn phần lệch khỏi nền trượt 11 mẫu, nên nhạy với biến động nhanh và cả sự đổi hướng của trọng lực trong hệ đồng hồ. Các cửa sổ lấy đối xứng quanh mẫu, phù hợp với bài toán phân loại sau khi đã thu cả chuỗi. |
+| FFT và tỷ lệ đổi dấu | FFT trên tối đa 32 mẫu cuối trừ trung bình trước khi tính `abs(FFT)²`. Tần số đỉnh tính bằng **chu kỳ/mẫu** vì code gọi `rfftfreq(n)` với khoảng mẫu mặc định bằng 1. Tỷ trọng thấp/trung/cao là tỷ trọng bình phương hệ số theo ba nhóm bin. Tỷ lệ đổi dấu đếm tỷ lệ cặp mẫu liền kề nằm khác phía so với trung bình. Hai đặc trưng mô tả nhịp dao động ở độ phân giải của cửa sổ này. |
+| Tỷ trọng theo trục và tương quan | Tỷ trọng theo trục dùng bình phương trung bình của tín hiệu từng trục chia tổng của ba trục. Nó mô tả trục có biên độ nổi trội. Tương quan mô tả các thành phần đồng biến hoặc nghịch biến, phụ thuộc vào hệ trục đồng hồ. |
+
+CSV cung cấp `sequence_counter` để sắp thứ tự mẫu. Bộ đếm tăng từng đơn vị trong chuỗi train, nhưng code không có khoảng thời gian giữa các mẫu bằng giây. Chỉ quy đổi phổ sang Hz khi biết tốc độ lấy mẫu thực tế và có cơ sở coi các mẫu cách đều. [Code xử lý IMU](../../src/features_imu.py) · [Code tạo bảng IMU](../../src/tree/build_features.py) · [Đơn vị tần số của NumPy](https://numpy.org/doc/stable/reference/generated/numpy.fft.rfftfreq.html)
 
 ## 4. Thử nghiệm Ablation Đặc trưng trên CV 5 fold
 
@@ -65,12 +102,12 @@ Mỗi dòng dưới đây thay đổi nhóm đặc trưng trên cùng bộ siêu
 
 ### Rút ra từ kiểm chứng giả thuyết (so với CNN1D)
 
-1. **Thống kê đoạn cuối chuỗi (`tail32`/`tail16`/`delta`) là yếu tố quan trọng nhất:** tăng **+0,028 đến +0,034** với RF và **+0,046** với GB (Macro F1 nhảy vọt từ 0,477 lên 0,558).
-2. **`angvel` cực kỳ quan trọng với cả mô hình cây:** bỏ `angvel` làm RF giảm -0,026 và GB giảm -0,031, xác nhận phát hiện từ CNN1D.
+1. **Đặc trưng đoạn cuối và đại lượng động học có ích cho cả hai mô hình.** So `full_only` với `no_rot_euler` để cả hai cấu hình cùng bỏ quaternion gốc và Euler. Khi dùng thêm các nhóm `tail32`, `tail16`, `delta` và đặc trưng động học ở đoạn cuối, CV tăng **0,0283 với RF** và **0,0429 với GB**. Đây là mức tăng của cả nhóm.
+2. **Góc quay giữa hai mẫu giúp phân loại cử chỉ.** So `no_angvel` với `no_rot_euler`, hai cấu hình cùng bỏ quaternion gốc và Euler. Khi bỏ thêm các đặc trưng `angvel`, CV giảm **0,0262 với RF** và **0,0276 với GB**. Kết quả phù hợp với việc các cử chỉ có tư thế cổ tay giống nhau vẫn có thể khác về trục hoặc mức quay trong quá trình thực hiện.
 3. **Bỏ `rot` có tác dụng ngược nhau giữa RF và GB:**
    - Với **RF**, mỗi nút chỉ chọn ngẫu nhiên $\sqrt{p}$ cột, nên bỏ các cột dư thừa (`rot`, `acc` gốc) giúp tăng CV từ 0,7181 lên **0,7241** (`cnn_like_11`).
    - Với **GB**, cây chọn điểm chia tham lam nên ít bị loãng bởi cột dư và vẫn trích xuất thêm một chút thông tin từ `rot`/Euler (0,7618 so với 0,7587; tuy nhiên mức chênh +0,003 nằm gần biên nhiễu).
-4. **`acc_jerk` và `acc_mag`:** không tạo cải thiện rõ khi đã có `lin_acc`, `grav`, `angvel` và thống kê cửa sổ trượt (`no_jerk_acc` gần ngang bằng `all`).
+4. **Nhóm sai phân và độ lớn gia tốc cần được tách nhỏ để đánh giá riêng.** So `no_jerk_acc` với `no_rot_euler`, khi bỏ nhóm này CV nhích 0,0007 với RF và 0,0023 với GB ở seed 42. Các mức chênh này nhỏ và phép thử thay đổi nhiều cột cùng lúc.
 
 ## 5. Tinh chỉnh siêu tham số trên CV (ghi nhận cả các lần thất bại)
 
