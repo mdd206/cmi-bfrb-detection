@@ -141,3 +141,82 @@ python src/tree/train.py --model rf --feature-set cnn_like_11 --n-estimators 500
 # 4. Huấn luyện & đánh giá HistGradientBoosting (chốt)
 python src/tree/train.py --model gb --feature-set all --max-iter 250 --lr 0.05 --max-leaf-nodes 15 --min-samples-leaf 20 --l2 1.0 --max-bins 127 --max-features 0.25 --class-weight none --seed 42 --holdout --name gb_imu_final
 ```
+
+## 9. Bổ sung ToF và THM cho RF và GB
+
+### 9.1. Mục tiêu
+
+Đo mức cải thiện của Random Forest (RF) và HistGradientBoosting (GB) khi thêm cảm biến khoảng cách ToF và cảm biến nhiệt THM vào đầu vào IMU.
+
+### 9.2. Cách đánh giá
+
+- **Mỗi lần chỉ thay đổi đầu vào.** Với từng mô hình, giữ nguyên siêu tham số ở mục 6 và chạy cả hai cấu hình với seed 42 trên scikit-learn 1.9.0.
+- **Chọn theo CV 5 fold theo người.** Điểm CV là trung bình điểm validation của 5 fold. Điểm OOF được tính trên dự đoán ngoài fold của cả 6.623 chuỗi trong tập phát triển. Cả hai dùng `competition_score`. Thử nghiệm này tắt chấm holdout. [Fold](../../folds/folds.csv) · [Metric](../../src/metric.py)
+
+### 9.3. Mô hình nền
+
+| Mô hình | Bộ đặc trưng IMU | Số đặc trưng | Cấu hình chính |
+|---|---|---:|---|
+| RF | `cnn_like_11` | 241 | 500 cây, tối thiểu 2 mẫu mỗi lá, `max_features=sqrt` |
+| GB | `all` | 472 | 250 vòng, learning rate 0,05, tối đa 15 lá, tối thiểu 20 mẫu mỗi lá |
+
+### 9.4. Quá trình tối ưu
+
+#### Bước 1. Thêm ToF và THM
+
+**Quan sát**
+
+GB chỉ dùng IMU đạt Binary F1 0,9655, trong khi Macro F1 là 0,5610. Trong 520 chuỗi véo cổ, 66 chuỗi bị dự đoán thành gãi cổ. Ở chiều ngược lại, 70 trong 520 chuỗi gãi cổ bị dự đoán thành véo cổ.
+
+**Giả thuyết**
+
+Khoảng cách ToF và thay đổi nhiệt độ so với đầu chuỗi có thể bổ sung thông tin về vùng tay tiếp cận, giúp giảm nhầm lẫn giữa một số cử chỉ BFRB có chuyển động cổ tay giống nhau.
+
+**Thử**
+
+Dùng `--with-tof` để ghép bảng IMU với bảng ToF/THM của Huy theo `sequence_id`. Hai bảng khớp đủ 8.151 chuỗi, mỗi chuỗi một dòng. Bảng ToF/THM có 487 đặc trưng, gồm thống kê trên toàn chuỗi và 32 bước cuối, chênh lệch đầu–cuối và tỷ lệ bước cảm biến bị lỗi. Sau khi ghép, RF dùng 728 đặc trưng và GB dùng 959. [Script tạo bảng ToF/THM](../../src/tof/build_features.py) · [Script huấn luyện](../../src/tree/train.py)
+
+**Kết quả**
+
+| Fold | RF chỉ IMU | RF thêm ToF/THM | GB chỉ IMU | GB thêm ToF/THM |
+|---|---:|---:|---:|---:|
+| 0 | 0,7119 | 0,7998 | 0,7525 | 0,8281 |
+| 1 | 0,7332 | 0,8035 | 0,7700 | 0,8390 |
+| 2 | 0,7266 | 0,7692 | 0,7664 | 0,8247 |
+| 3 | 0,7292 | 0,7751 | 0,7560 | 0,8214 |
+| 4 | 0,7095 | 0,7481 | 0,7690 | 0,7918 |
+
+**Rút ra**
+
+Cả hai mô hình cải thiện trên 5/5 fold. Với GB, recall của véo má tăng từ 40,6% lên 58,0% và gãi cổ tăng từ 50,2% lên 67,9%. Hai cử chỉ véo cổ và gãi cổ vẫn hay bị nhầm với nhau. Số lỗi giữa hai lớp này ở GB tăng từ 136 lên 175. Với RF, recall của gãi cổ tăng từ 35,4% lên 57,9%, còn nhổ lông mi giảm từ 56,5% xuống 49,8%.
+
+### 9.5. Kết quả cuối
+
+| Mô hình | Đầu vào | Số đặc trưng | CV (trung bình ± độ lệch chuẩn) | OOF | Binary F1 (OOF) | Macro F1 (OOF) |
+|---|---|---:|---:|---:|---:|---:|
+| RF | IMU | 241 | 0,7221 ± 0,0107 | 0,7223 | 0,9493 | 0,4952 |
+| RF | IMU + ToF + THM | 728 | 0,7791 ± 0,0229 | 0,7794 | 0,9581 | 0,6007 |
+| GB | IMU | 472 | 0,7628 ± 0,0080 | 0,7632 | 0,9655 | 0,5610 |
+| GB | IMU + ToF + THM | 959 | **0,8210 ± 0,0176** | **0,8213** | **0,9733** | **0,6694** |
+
+### 9.6. Kết luận
+
+- **Giữ ToF/THM cho cả hai mô hình.** Tính trước khi làm tròn, RF tăng 0,0570 CV và 0,0572 OOF. GB tăng 0,0582 CV và 0,0581 OOF. Phần lớn mức tăng đến từ Macro F1, tăng 0,1055 với RF và 0,1084 với GB.
+- **Cấu hình tốt nhất là GB với IMU + ToF + THM.** Kết quả đo tác động của hai nhóm đặc trưng bổ sung khi dùng cùng nhau, trên seed 42.
+
+### 9.7. Lệnh tái lập
+
+```powershell
+python src/preprocess.py
+python src/tree/build_features.py
+python src/tof/build_features.py
+
+python src/tree/train.py --model rf --feature-set cnn_like_11 --n-estimators 500 --min-samples-leaf 2 --max-features sqrt --seed 42 --name rf_imu_ref_s42
+python src/tree/train.py --model rf --feature-set cnn_like_11 --with-tof --n-estimators 500 --min-samples-leaf 2 --max-features sqrt --seed 42 --name rf_imu_tof_thm_s42
+python src/tree/train.py --model gb --feature-set all --max-iter 250 --lr 0.05 --max-leaf-nodes 15 --min-samples-leaf 20 --l2 1.0 --max-bins 127 --max-features 0.25 --seed 42 --name gb_imu_ref_s42
+python src/tree/train.py --model gb --feature-set all --with-tof --max-iter 250 --lr 0.05 --max-leaf-nodes 15 --min-samples-leaf 20 --l2 1.0 --max-bins 127 --max-features 0.25 --seed 42 --name gb_imu_tof_thm_s42
+```
+
+Mỗi lệnh lưu kết quả 5 fold vào `*_summary.csv`, dự đoán vào `*_oof.csv` và xác suất vào `*_oof_probs.npy` trong `outputs/tree/`. Thứ tự cột xác suất là thứ tự tên lớp đã sắp xếp trong tập phát triển.
+
+Trong môi trường Windows dùng cho lần đánh giá này, joblib báo lỗi quyền khi tạo pool. RF chạy với `LOKY_MAX_CPU_COUNT=1`. Các fold của GB được chạy song song, mỗi lần fit dùng `OMP_NUM_THREADS=1` với cùng cấu hình mô hình và cùng dữ liệu từng fold.
