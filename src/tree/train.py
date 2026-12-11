@@ -1,4 +1,4 @@
-"""Train and evaluate tree-based models (Random Forest / HistGradientBoosting) on IMU tabular data.
+"""Train and evaluate tree-based models on IMU with optional ToF and thermal features.
 
 Follows the team's evaluation protocol in docs/task_models.md:
 - 5-fold StratifiedGroupKFold on split == "train" (folds/folds.csv)
@@ -209,9 +209,12 @@ def run_cv(table, folds, feature_cols, cfg):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train RF / HistGradientBoosting on IMU tabular features")
+    parser = argparse.ArgumentParser(description="Train RF / HistGradientBoosting on sensor features")
     parser.add_argument("--model", choices=["rf", "gb"], required=True)
-    parser.add_argument("--feature-set", default="no_rot_euler")
+    parser.add_argument("--feature-set", default="no_rot_euler", help="Select the IMU feature subset")
+    parser.add_argument(
+        "--with-tof", action="store_true", help="Add ToF and thermal features from tof_tabular.parquet"
+    )
     parser.add_argument("--n-estimators", type=int, default=400, help="RF trees")
     parser.add_argument("--max-iter", type=int, default=300, help="GB boosting iterations")
     parser.add_argument("--lr", type=float, default=0.05, help="GB learning rate")
@@ -228,7 +231,18 @@ def main():
     parser.add_argument("--name", default=None)
     cfg = vars(parser.parse_args())
     if cfg["name"] is None:
-        cfg["name"] = f"{cfg['model']}_{cfg['feature_set']}"
+        suffix = "_tof_thm" if cfg["with_tof"] else ""
+        cfg["name"] = f"{cfg['model']}_{cfg['feature_set']}{suffix}"
+
+    processed = ROOT / "data" / "processed"
+    table = pd.read_parquet(processed / "imu_tabular.parquet")
+    feature_cols = select_features(table.columns.tolist(), cfg["feature_set"])
+    if cfg["with_tof"]:
+        tof = pd.read_parquet(processed / "tof_tabular.parquet")
+        if set(table["sequence_id"]) != set(tof["sequence_id"]):
+            raise ValueError("The IMU and ToF/thermal tables must contain the same sequence_id values")
+        table = table.join(tof.set_index("sequence_id"), on="sequence_id", validate="one_to_one")
+        feature_cols.extend(tof.columns.drop("sequence_id"))
 
     out_dir = ROOT / "outputs" / "tree"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -240,9 +254,7 @@ def main():
         handlers=[logging.StreamHandler(), logging.FileHandler(f"{prefix}.log", encoding="utf-8")],
     )
 
-    table = pd.read_parquet(ROOT / "data" / "processed" / "imu_tabular.parquet")
     folds = pd.read_csv(ROOT / "folds" / "folds.csv")
-    feature_cols = select_features(table.columns.tolist(), cfg["feature_set"])
     log.info(f"{cfg} | n_features={len(feature_cols)}")
 
     summary, oof_df, oof_probs, test_probs = run_cv(table, folds, feature_cols, cfg)
