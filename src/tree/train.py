@@ -11,33 +11,47 @@ import logging
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 os.environ.setdefault("LOKY_MAX_CPU_COUNT", str(os.cpu_count() or 8))
 
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "src"))
 
 from metric import competition_score
+from tree.build_features import CORR_PAIRS
+from tree.routing import missing_template
 
 log = logging.getLogger("tree")
 
 ROT_RAW_KEYS = ("rot_w", "rot_x", "rot_y", "rot_z")
 ROT_EULER_KEYS = ("rot_roll", "rot_pitch", "rot_yaw", "rot_ang_vel")
 ANGVEL_KEYS = ("angvel_x", "angvel_y", "angvel_z", "angvel_mag")
-JERK_ACC_KEYS = ("acc_jerk", "acc_mag", "acc_dyn_mag", "acc_mag_roll")
+JERK_ACC_KEYS = ("acc_jerk", "acc_mag", "acc_dyn_mag", "acc_mag_roll_mean_5", "acc_mag_roll_std_5")
+CORR_CHANNELS = {f"tail32_corr_{a}_{b}": (a, b) for a, b in CORR_PAIRS}
 
 
 def _has_channel(col, keys):
     """Return True if column name corresponds to any exact channel in keys."""
-    for k in keys:
-        if col == k or col.endswith(f"_{k}") or f"_{k}_" in col:
-            return True
-    return False
+    if col in CORR_CHANNELS:
+        return any(channel in keys for channel in CORR_CHANNELS[col])
+    # Remove the statistic prefix first. Matching suffixes would confuse
+    # acc_mag with lin_acc_mag and remove 24 unrelated features.
+    if col.startswith("delta_tail_head_"):
+        channel = col.removeprefix("delta_tail_head_")
+    elif col.startswith("tail32_fft_"):
+        channel = col.split("_", 3)[-1]
+    elif col.startswith(("full_", "tail32_", "tail16_")):
+        channel = col.split("_", 2)[-1]
+    else:
+        channel = col
+    return channel in keys
 
 
 def select_features(all_cols, feature_set):
@@ -80,7 +94,7 @@ def select_features(all_cols, feature_set):
             if not _has_channel(c, drop) and "_corr_" not in c and "_eratio_" not in c
         ]
     if feature_set == "cnn_like_11":
-        # Same 11 core signals as CNN1D (lin_acc, grav, angvel, rot_missing) + seq_len
+        # CNN1D core signals plus lin_acc_mag and sequence length.
         keep = (
             "seq_len", "rot_missing",
             "lin_acc_x", "lin_acc_y", "lin_acc_z", "lin_acc_mag",
@@ -105,7 +119,7 @@ def make_model(cfg):
             max_features=max_feat,
             class_weight=cw,
             random_state=cfg["seed"],
-            n_jobs=-1,
+            n_jobs=1 if cfg.get("fold_jobs", 1) > 1 else -1,
         )
     if cfg["model"] == "gb":
         return HistGradientBoostingClassifier(
@@ -126,27 +140,60 @@ def make_model(cfg):
     raise ValueError(f"Unknown model: {cfg['model']}")
 
 
-def run_cv(table, folds, feature_cols, cfg):
+def validate_folds(folds):
+    if folds["sequence_id"].duplicated().any() or folds[["sequence_id", "subject", "fold"]].isna().any().any():
+        raise ValueError("Expected unique sequence IDs and complete subject/fold assignments")
+    if not folds["split"].isin(["train", "test"]).all():
+        raise ValueError("Unknown split")
+    if (folds.groupby("subject")[["split", "fold"]].nunique() > 1).any().any():
+        raise ValueError("A subject occurs in more than one split or fold")
+    dev = folds.loc[folds["split"] == "train"]
+    if dev["fold"].nunique() < 2 or (dev["fold"] < 0).any() or dev["gesture"].isna().any():
+        raise ValueError("Expected labelled development rows with at least two folds")
+
+
+def run_cv(table, folds, feature_cols, cfg, *, output_prefix=None):
+    validate_folds(folds)
     dev = folds[folds["split"] == "train"].reset_index(drop=True)
     test = folds[folds["split"] == "test"].reset_index(drop=True)
     gestures = sorted(dev["gesture"].unique())
     g2i = {g: i for i, g in enumerate(gestures)}
 
-    idx_table = table.set_index("sequence_id")
+    idx_table = table.set_index("sequence_id", verify_integrity=True)
     X_dev = idx_table.loc[dev["sequence_id"], feature_cols].to_numpy(dtype=np.float32)
     y_dev = dev["gesture"].map(g2i).to_numpy()
     fold_ids = dev["fold"].to_numpy()
 
-    X_test = idx_table.loc[test["sequence_id"], feature_cols].to_numpy(dtype=np.float32)
+    if cfg["holdout"]:
+        X_test = idx_table.loc[test["sequence_id"], feature_cols].to_numpy(dtype=np.float32)
     test_probs = np.zeros((len(test), len(gestures)), dtype=np.float64)
-    oof_probs = np.zeros((len(dev), len(gestures)), dtype=np.float64)
+    oof_probs = np.full((len(dev), len(gestures)), np.nan)
+    simulate = cfg.get("simulate_missing", False)
+    save_models = cfg.get("save_models", False)
+    if (simulate or save_models) and output_prefix is None:
+        raise ValueError("Output prefix required for simulated predictions or saved models")
+    if simulate:
+        template = missing_template()
+        aux_idx = pd.Index(feature_cols).get_indexer(template.index)
+        if (aux_idx < 0).any():
+            raise ValueError("Missing ToF/thermal columns for simulation")
+        masked_probs = np.full_like(oof_probs, np.nan)
 
     rows = []
-    for k in sorted(np.unique(fold_ids)):
+    unique_folds = np.unique(fold_ids)
+
+    def fit_fold(k):
         start = time.time()
         tr, va = fold_ids != k, fold_ids == k
+        if np.unique(y_dev[tr]).size != len(gestures):
+            raise ValueError(f"Training subset of fold {k} is missing a class")
         model = make_model(cfg)
         model.fit(X_dev[tr], y_dev[tr])
+        if save_models:
+            import joblib
+            joblib.dump(dict(model=model, features=feature_cols, gestures=gestures,
+                             fold=int(k), sklearn=sklearn.__version__),
+                        f"{output_prefix}_fold{k}.joblib", compress=3)
 
         tr_pred = model.predict(X_dev[tr])
         tr_score, _, _ = competition_score(
@@ -154,31 +201,47 @@ def run_cv(table, folds, feature_cols, cfg):
         )
 
         va_probs = model.predict_proba(X_dev[va])
-        oof_probs[va] = va_probs
+        if simulate:
+            # Boolean indexing creates a copy. Never change the training or original validation data.
+            masked = X_dev[va]
+            masked[:, aux_idx] = template.to_numpy(dtype=np.float32)
+            masked_probs[va] = model.predict_proba(masked)
         va_pred = va_probs.argmax(axis=1)
         va_score, va_bin, va_mac = competition_score(
             [gestures[i] for i in y_dev[va]], [gestures[i] for i in va_pred]
         )
 
-        if cfg["holdout"]:
-            test_probs += model.predict_proba(X_test) / 5.0
+        holdout_probs = model.predict_proba(X_test) if cfg["holdout"] else None
 
         elapsed = time.time() - start
-        rows.append(
-            {
-                "fold": k,
-                "train_score": tr_score,
-                "val_score": va_score,
-                "val_binary_f1": va_bin,
-                "val_macro_f1": va_mac,
-                "seconds": round(elapsed, 1),
-            }
-        )
+        row = {
+            "fold": k,
+            "train_score": tr_score,
+            "val_score": va_score,
+            "val_binary_f1": va_bin,
+            "val_macro_f1": va_mac,
+            "seconds": round(elapsed, 1),
+        }
         log.info(
             f"Fold {k} | train {tr_score:.4f} | val {va_score:.4f} "
             f"(binary {va_bin:.4f}, macro {va_mac:.4f}) | {elapsed:.1f}s"
         )
+        return row, va, va_probs, holdout_probs
 
+    jobs = min(len(unique_folds), cfg.get("fold_jobs", 1))
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for row, va, va_probs, holdout_probs in pool.map(fit_fold, unique_folds):
+            rows.append(row)
+            oof_probs[va] = va_probs
+            if holdout_probs is not None:
+                test_probs += holdout_probs / len(unique_folds)
+
+    if not np.isfinite(oof_probs).all() or not np.allclose(oof_probs.sum(axis=1), 1.0):
+        raise ValueError("Missing or invalid OOF probabilities")
+    if simulate:
+        if not np.allclose(masked_probs.sum(axis=1), 1.0):
+            raise ValueError("Invalid masked OOF probabilities")
+        np.save(f"{output_prefix}_masked_probs.npy", masked_probs)
     summary = pd.DataFrame(rows)
     oof_pred = oof_probs.argmax(axis=1)
     oof_score, oof_bin, oof_mac = competition_score(
@@ -227,9 +290,18 @@ def main():
     parser.add_argument("--class-weight", default="none", choices=["none", "balanced"])
     parser.add_argument("--early-stopping", action="store_true")
     parser.add_argument("--holdout", action="store_true")
+    parser.add_argument("--simulate-missing", action="store_true",
+                        help="Also predict validation rows with all ToF/THM sensors masked")
+    parser.add_argument("--save-models", action="store_true", help="Save each fold model and its schema")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--fold-jobs", type=int, default=1,
+                        help="Parallel folds. Set OMP_NUM_THREADS=1 for parallel GB fits.")
     parser.add_argument("--name", default=None)
     cfg = vars(parser.parse_args())
+    if cfg["simulate_missing"] and not cfg["with_tof"]:
+        parser.error("--simulate-missing requires --with-tof")
+    if cfg["fold_jobs"] < 1:
+        parser.error("--fold-jobs must be positive")
     if cfg["name"] is None:
         suffix = "_tof_thm" if cfg["with_tof"] else ""
         cfg["name"] = f"{cfg['model']}_{cfg['feature_set']}{suffix}"
@@ -257,10 +329,12 @@ def main():
     folds = pd.read_csv(ROOT / "folds" / "folds.csv")
     log.info(f"{cfg} | n_features={len(feature_cols)}")
 
-    summary, oof_df, oof_probs, test_probs = run_cv(table, folds, feature_cols, cfg)
+    summary, oof_df, oof_probs, test_probs = run_cv(
+        table, folds, feature_cols, cfg, output_prefix=prefix
+    )
 
     cfg_cols = {k: str(v) for k, v in cfg.items()}
-    summary.assign(**cfg_cols).to_csv(f"{prefix}_summary.csv", index=False)
+    summary.assign(**cfg_cols, sklearn_version=sklearn.__version__).to_csv(f"{prefix}_summary.csv", index=False)
     oof_df.to_csv(f"{prefix}_oof.csv", index=False)
     np.save(f"{prefix}_oof_probs.npy", oof_probs)
     if cfg["holdout"]:
