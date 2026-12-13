@@ -158,25 +158,25 @@ Kết quả tương tự lúc thử trên `StandardScaler`: `balanced` làm gi�
 
 ![Confusion Matrix OOF — Logistic Regression (all, quantile, C = 0.05)](./logistic_confusion.png)
 
-#### Kết quả từng lớp BFRB trên OOF (`all, quantile, C = 0.05`)
+#### Kết quả từng lớp BFRB trên OOF (`logistic_imu_final`: `all, quantile, C = 0.05`)
 
 | Lớp BFRB | Precision | Recall | F1 | Số mẫu |
 |---|---:|---:|---:|---:|
-| `Forehead - scratch` (Trán - gãi) | 0.642 | 0.740 | 0.688 | 520 |
+| `Forehead - scratch` (Trán - gãi) | 0.643 | 0.742 | 0.689 | 520 |
 | `Forehead - pull hairline` (Trán - giật chân tóc) | 0.537 | 0.537 | 0.537 | 520 |
-| `Eyelash - pull hair` (Lông mi - nhổ lông) | 0.511 | 0.535 | 0.523 | 520 |
+| `Eyelash - pull hair` (Lông mi - nhổ lông) | 0.512 | 0.535 | 0.523 | 520 |
 | `Above ear - pull hair` (Trên tai - giật tóc) | 0.490 | 0.544 | 0.516 | 518 |
-| `Neck - scratch` (Cổ - gãi) | 0.471 | 0.467 | 0.469 | 520 |
-| `Neck - pinch skin` (Cổ - véo da) | 0.383 | 0.342 | 0.361 | 520 |
-| `Cheek - pinch skin` (Má - véo da) | 0.370 | 0.348 | 0.359 | 517 |
-| `Eyebrow - pull hair` (Lông mày - nhổ lông) | 0.362 | 0.286 | 0.319 | 518 |
+| `Neck - scratch` (Cổ - gãi) | 0.470 | 0.467 | 0.469 | 520 |
+| `Neck - pinch skin` (Cổ - véo da) | 0.385 | 0.344 | 0.363 | 520 |
+| `Cheek - pinch skin` (Má - véo da) | 0.372 | 0.348 | 0.360 | 517 |
+| `Eyebrow - pull hair` (Lông mày - nhổ lông) | 0.361 | 0.286 | 0.319 | 518 |
 
 #### Các cặp nhầm lẫn nhiều nhất (trên 4.153 mẫu BFRB)
 - `Neck - pinch skin` → `Above ear - pull hair`: **110** lần (21%)
 - `Eyebrow - pull hair` ↔ `Eyelash - pull hair`: **109** lần chiều đi (21%) và **82** lần chiều ngược lại (16%)
 - `Neck - pinch skin` → `Neck - scratch`: **78** lần (15%)
 - `Eyebrow - pull hair` → `Cheek - pinch skin`: **70** lần (14%)
-- `Neck - pinch skin` → `Cheek - pinch skin`: **69** lần (13%)
+- `Neck - pinch skin` → `Cheek - pinch skin`: **68** lần (13%)
 
 #### Nhận xét
 - **Tách BFRB và non-BFRB rất tốt (`Binary F1 = 0.9661`):** hai góc phần tư chéo giữa BFRB và non-BFRB trên ma trận gần như bằng `0.00–0.02`.
@@ -197,9 +197,9 @@ Cấu hình được khóa trước khi chấm holdout (`split == "test"`, 16 ng
 | Sau chỉnh L2 | `all`, `standard`, `C = 0.1` | 0.7357 ± 0.0074 | 0.7359 | 0.9639 | 0.5079 | — | — | — |
 | **Chốt cuối (`logistic_imu_final`)** | **`all`, `quantile`, `C = 0.05`** | **0.7454 ± 0.0033** | **0.7452** | **0.9661** | **0.5243** | **0.7913** | **0.9864** | **0.5961** |
 
-- Trên tập holdout 16 người chưa từng thấy, mô hình đạt **0.7913** (`Binary F1 = 0.9864`, `Macro F1 = 0.5961`).
+- Trên tập holdout 16 người chưa từng thấy, mô hình đạt **0.7913** (`Binary F1 = 0.9864`, `Macro F1 = 0.5961`). *(Chênh lệch rất nhỏ giữa lượt quét CV `0.7451` và lượt chạy chốt `0.7454` chỉ do thứ tự cộng số thực đa luồng OpenBLAS của L-BFGS.)*
 - Điểm holdout cao hơn OOF `+0.0461` do tập 16 người holdout nhìn chung dễ hơn trung bình 65 người dev và được hưởng lợi từ trung bình xác suất 5 mô hình fold; vì vậy khi so sánh với các mô hình khác vẫn lấy CV/OOF làm chính.
-- Hai file xác suất `logistic_imu_final_20261211_223409_oof_probs.npy` và `_test_probs.npy` đã lưu đúng chuẩn, sẵn sàng ghép ensemble cùng các họ mô hình khác.
+- Hai file xác suất `logistic_imu_final_<timestamp>_oof_probs.npy` và `_test_probs.npy` đã lưu đúng chuẩn, sẵn sàng ghép ensemble cùng các họ mô hình khác.
 
 ---
 
@@ -212,6 +212,6 @@ python src/logistic/train.py --feature-set all --preprocess standard --C 1.0 --n
 # 2. Cấu hình chốt cuối và chấm holdout 1 lần duy nhất
 python src/logistic/train.py --feature-set all --preprocess quantile --C 0.05 --holdout --name logistic_imu_final
 
-# 3. Vẽ Confusion Matrix OOF (tiếng Việt)
-python src/cnn1d/plot_confusion.py outputs/logistic/logistic_imu_final_20261211_223409_oof.csv --vi
+# 3. Vẽ Confusion Matrix OOF (tiếng Việt; thay <timestamp> bằng hậu tố file vừa sinh ở bước 2)
+python src/cnn1d/plot_confusion.py outputs/logistic/logistic_imu_final_<timestamp>_oof.csv --vi
 ```
