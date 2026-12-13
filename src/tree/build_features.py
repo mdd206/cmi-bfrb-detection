@@ -52,7 +52,7 @@ CORR_PAIRS = [
     ("angvel_mag", "lin_acc_mag"),
 ]
 
-TAIL_LEN = 32  # Median Gesture phase is 31 steps and always ends the sequence
+TAIL_LEN = 32  # Median Gesture phase is 31 steps when present.
 END_LEN = 16
 
 
@@ -187,13 +187,13 @@ def build_imu_table(df):
     rev_pos = work.groupby("sequence_id", sort=False).cumcount(ascending=False)
     tail32 = work[rev_pos < TAIL_LEN]
     tail16 = work[rev_pos < END_LEN]
-    # Earlier portion before the last 32 steps (falls back to full sequence for short sequences)
+    # Short sequences have an empty head, so the shift below defaults to zero.
     head = work[rev_pos >= TAIL_LEN]
 
     # 1. Full-sequence summary statistics
     full_stats = _agg_window(work, ALL_STEP_COLS, "full")
 
-    # 2. Last-32-step window (Gesture phase is always at the end, median 31 steps)
+    # 2. Last-32-step window (Gesture phase is at the end when present)
     tail32_stats = _agg_window(tail32, TAIL_DETAIL_COLS, "tail32")
 
     # 3. Last-16-step mean and std (core end-of-gesture focus)
@@ -219,7 +219,8 @@ def build_imu_table(df):
     table = pd.concat(
         [meta, full_stats, tail32_stats, tail16_stats, delta_stats, tail_dyn], axis=1
     )
-    table = table.replace([np.inf, -np.inf], 0.0).fillna(0.0)
+    if not np.isfinite(table.to_numpy()).all():
+        raise ValueError("Unexpected NaN or infinity in the IMU features")
 
     # Cast numeric feature columns to float32 to keep the parquet compact and fast
     for c in table.columns:
@@ -241,11 +242,10 @@ def main():
     df = pd.read_parquet(in_path, columns=needed)
     table = build_imu_table(df)
 
+    assert table["sequence_id"].is_unique, "Duplicate sequence_id in output table!"
+    assert np.isfinite(table.drop(columns="sequence_id")).all().all(), "Non-finite IMU feature!"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     table.to_parquet(out_path, index=False)
-
-    assert table["sequence_id"].is_unique, "Duplicate sequence_id in output table!"
-    assert table.isna().sum().sum() == 0, "NaN found in output table!"
     print(f"Saved {out_path} | shape: {table.shape}")
 
 
