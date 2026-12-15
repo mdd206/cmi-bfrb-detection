@@ -59,24 +59,23 @@ def add_acc_features(df, feat):
     az = df["acc_z"].to_numpy(dtype=np.float64)
 
     feat["acc_mag"] = np.sqrt(ax * ax + ay * ay + az * az)
-    # Wrist tilt angles capture gravity direction (key for posture separation)
+    # Tilt angles from the gravity part of acc
     feat["acc_pitch"] = np.arctan2(ay, np.sqrt(ax * ax + az * az))
     feat["acc_roll"] = np.arctan2(-ax, az)
 
     seq_group = df.groupby("sequence_id", sort=False)
 
-    # Step-to-step acceleration change (jerk) within each sequence
     d_acc = seq_group[ACC_COLS].diff().fillna(0.0).to_numpy(dtype=np.float64)
     feat["acc_jerk"] = np.linalg.norm(d_acc, axis=1)
 
-    # Short centered rolling window captures local motion intensity and tremor amplitude
+    # Short centered window: local motion intensity
     roll_5 = feat["acc_mag"].groupby(df["sequence_id"], sort=False).rolling(
         window=5, min_periods=1, center=True
     )
     feat["acc_mag_roll_mean_5"] = roll_5.mean().reset_index(level=0, drop=True)
     feat["acc_mag_roll_std_5"] = roll_5.std(ddof=0).reset_index(level=0, drop=True).fillna(0.0)
 
-    # Subtract wider rolling mean (gravity baseline) to isolate dynamic hand movement
+    # Subtract a wider rolling mean (slow gravity part) to keep the hand movement
     grav_est = (
         seq_group[ACC_COLS]
         .rolling(window=11, min_periods=1, center=True)
@@ -101,8 +100,8 @@ def add_rot_features(df, feat):
     feat["rot_pitch"] = np.arcsin(np.clip(2.0 * (w * y - z * x), -1.0, 1.0))
     feat["rot_yaw"] = np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
-    # Angular displacement between consecutive steps using |q_t . q_{t-1}|
-    # (absolute dot product avoids pi jumps caused by q == -q sign ambiguity)
+    # Rotation angle between consecutive steps from |q_t . q_{t-1}|
+    # (abs() because q and -q are the same rotation)
     q_curr = df[ROT_COLS].to_numpy(dtype=np.float64)
     q_prev = df.groupby("sequence_id", sort=False)[ROT_COLS].shift(1)
     q_prev = q_prev.fillna(df[ROT_COLS]).to_numpy(dtype=np.float64)

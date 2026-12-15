@@ -17,9 +17,9 @@ TOF_SENSOR_COLS = {
 }
 TOF_COLS = [col for i in range(1, 6) for col in TOF_SENSOR_COLS[f"tof_{i}"]]
 
-# Physical ceiling (mm) for "no object detected" (-1), just above max valid reading (249 mm)
+# Distance used for "no object" (-1), just above the largest valid reading (249, raw units)
 NO_OBJECT_DIST = 255.0
-# Minimum normal wrist/ambient temperature (°C); below this indicates sensor offset or dead channel
+# A thermal channel below this (°C) is offset or dead
 NORMAL_THM_FLOOR = 20.0
 
 
@@ -31,7 +31,7 @@ def clean_imu(df, demo):
     work = df[["sequence_id"] + IMU_COLS].copy()
     work["rot_missing"] = work[ROT_COLS].isna().any(axis=1).astype(np.int8)
 
-    # Impute strictly within each sequence (separate groupby calls so bfill never crosses sequences)
+    # Fill gaps within each sequence only (two groupby calls, so bfill never crosses sequences)
     work[IMU_COLS] = work.groupby("sequence_id", sort=False)[IMU_COLS].ffill()
     work[IMU_COLS] = work.groupby("sequence_id", sort=False)[IMU_COLS].bfill()
     work[ACC_COLS] = work[ACC_COLS].fillna(0.0)
@@ -41,7 +41,7 @@ def clean_imu(df, demo):
     work.loc[still_missing, "rot_w"] = 1.0
     work.loc[still_missing, ["rot_x", "rot_y", "rot_z"]] = 0.0
 
-    # Normalize to unit quaternions; fall back to identity if norm is degenerate
+    # Normalize to unit quaternions; use identity if the norm is ~0
     q = work[ROT_COLS].to_numpy(dtype=np.float64)
     norm = np.linalg.norm(q, axis=1, keepdims=True)
     valid = norm[:, 0] > 1e-8
@@ -69,8 +69,8 @@ def clean_thm(df):
     out = df[["sequence_id", "sequence_counter"] + THM_COLS].copy()
     seq_grp = out.groupby("sequence_id", sort=False)
 
-    # Detect dead flatline sensors per sequence (e.g. SUBJ_028998 thm_3 == 0.0 throughout)
-    # Active offset sensors (e.g. SUBJ_036405 thm_1 with std > 0.2) are kept to preserve delta_thm
+    # Dead sensor: flat and below 20°C for the whole sequence (e.g. thm_3 of SUBJ_028998).
+    # Offset but active sensors (e.g. thm_1 of SUBJ_036405) are kept for their temperature change.
     seq_std = seq_grp[THM_COLS].transform("std").fillna(0.0)
     seq_mean = seq_grp[THM_COLS].transform("mean")
     dead_flatline = (seq_mean < NORMAL_THM_FLOOR) & (seq_std < 1e-4)
@@ -79,20 +79,20 @@ def clean_thm(df):
         out[f"{c}_broken"] = (out[c].isna() | dead_flatline[c]).astype(np.int8)
         out.loc[dead_flatline[c], c] = np.nan
 
-    # Interpolate partial missing values strictly within each sequence
+    # Fill short gaps within each sequence
     out[THM_COLS] = out.groupby("sequence_id", sort=False)[THM_COLS].ffill()
     out[THM_COLS] = out.groupby("sequence_id", sort=False)[THM_COLS].bfill()
 
-    # Temperature change from the start of the sequence (needed to rebuild broken channels)
+    # Temperature change from the start of the sequence, used to rebuild broken channels
     seq_base = thm_baseline(out)
     delta_df = out[THM_COLS] - seq_base
 
-    # If a channel is broken for the entire sequence, use the row mean change of working channels
+    # A channel broken for the whole sequence gets the mean change of the working channels
     row_mean_delta = delta_df.mean(axis=1).fillna(0.0)
     for c in THM_COLS:
         delta_df[c] = delta_df[c].fillna(row_mean_delta)
 
-    # Align absolute temperature for broken or offset-shifted (< 20°C) channels using healthy sensors
+    # Rebuild the absolute temperature of broken or offset (< 20°C) channels from healthy ones
     healthy_base = seq_base.where(seq_base >= NORMAL_THM_FLOOR).mean(axis=1).fillna(27.0)
     for c in THM_COLS:
         needs_align = out[c].isna() | (seq_base[c] < NORMAL_THM_FLOOR)
@@ -123,7 +123,7 @@ def clean_tof(df):
         index=df.index,
     )
 
-    # Map -1 to 255.0 mm, impute broken steps per sequence, fallback to 255.0 mm
+    # -1 -> NO_OBJECT_DIST, fill broken steps within the sequence, else NO_OBJECT_DIST
     pixels = pd.DataFrame(np.where(arr == -1.0, NO_OBJECT_DIST, arr), index=df.index, columns=TOF_COLS)
     pixels = pixels.groupby(df["sequence_id"], sort=False).ffill()
     pixels = pixels.groupby(df["sequence_id"], sort=False).bfill()

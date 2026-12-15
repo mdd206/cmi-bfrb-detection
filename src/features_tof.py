@@ -6,12 +6,12 @@ from preprocess import NO_OBJECT_DIST, THM_COLS, TOF_SENSOR_COLS, thm_baseline
 
 def add_thm_features(df, feat):
     """Add temperature change from the start of the sequence and cross-sensor summaries."""
-    # Relative temperature change cancels subject baseline shifts and calibration offsets
+    # Change from the start removes differences in baseline temperature between subjects
     delta_df = df[THM_COLS] - thm_baseline(df)
     for c in THM_COLS:
         feat[f"{c}_delta"] = delta_df[c].to_numpy(dtype=np.float32)
 
-    # Cross-sensor thermal summaries and spatial contrast (upper/side thm_1..3 vs lower thm_4..5)
+    # Summaries over the 5 sensors, and thm_1..3 vs thm_4..5
     delta_arr = delta_df.to_numpy(dtype=np.float32)
     feat["thm_delta_mean"] = delta_arr.mean(axis=1)
     feat["thm_delta_std"] = delta_arr.std(axis=1)
@@ -36,7 +36,6 @@ def add_tof_features(df, feat):
         n_valid = valid_mask.sum(axis=1)
         no_obj = n_valid == 0
 
-        # Distance statistics over valid pixels
         safe_count = np.maximum(n_valid, 1).astype(np.float32)
         valid_vals = np.where(valid_mask, arr, 0.0)
         mean_val = valid_vals.sum(axis=1) / safe_count
@@ -45,7 +44,7 @@ def add_tof_features(df, feat):
         min_val = np.where(valid_mask, arr, np.inf).min(axis=1)
         max_val = np.where(valid_mask, arr, -np.inf).max(axis=1)
 
-        # When no object is detected, set distance to physical ceiling (255.0 mm)
+        # No pixel sees an object: use the far distance
         mean_val[no_obj] = NO_OBJECT_DIST
         min_val[no_obj] = NO_OBJECT_DIST
         max_val[no_obj] = NO_OBJECT_DIST
@@ -57,7 +56,7 @@ def add_tof_features(df, feat):
         for s_arr in (active, mean_val, std_val, min_val, max_val):
             s_arr[broken] = np.nan
 
-        # 4x4 Quadrant directional asymmetries on the 8x8 grid
+        # Share of active pixels in each 4x4 quadrant -> left-right and top-bottom differences
         grid_valid = valid_mask.reshape(n_rows, 8, 8).astype(np.float32)
         q1 = grid_valid[:, :4, :4].mean(axis=(1, 2))  # Top-Left
         q2 = grid_valid[:, :4, 4:].mean(axis=(1, 2))  # Top-Right
@@ -77,7 +76,7 @@ def add_tof_features(df, feat):
         tof_stats["lr_diff"][:, idx] = lr_diff
         tof_stats["tb_diff"][:, idx] = tb_diff
 
-    # Impute per-sensor ToF summary features within each sequence, then cross-sensor fallback
+    # Fill broken steps within the sequence, then with the mean of the other sensors
     defaults = {
         "active": 0.0,
         "mean": NO_OBJECT_DIST,
@@ -98,7 +97,7 @@ def add_tof_features(df, feat):
             feat[c] = s_df[c].to_numpy(dtype=np.float32)
         tof_stats[s_name] = s_df.to_numpy(dtype=np.float32)
 
-    # Cross-sensor ToF aggregations (separates BFRB face/neck from knee/leg touches)
+    # Compare the 5 sensors (tof_5 helps separate head/neck from knee/leg gestures)
     act_mat = tof_stats["active"]
     mean_mat = tof_stats["mean"]
     min_mat = tof_stats["min"]
