@@ -44,6 +44,68 @@ class ConvBranch(nn.Module):
         return h
 
 
+class ToF2DBranch(nn.Module):
+    """Per-step 2D CNN over raw 5x8x8 ToF grids (C_in=5) followed by temporal 1D ConvBranch."""
+
+    def __init__(
+        self,
+        tof_conv2d=(16, 32),
+        tof_channels=(32, 64),
+        kernel_size=3,
+        use_valid_mask=False,
+        block_dropout=0.2,
+    ):
+        super().__init__()
+        self.use_valid_mask = use_valid_mask
+        in_ch = 10 if use_valid_mask else 5
+
+        self.convs2d = nn.ModuleList()
+        spatial_size = 8
+        for out_ch in tof_conv2d:
+            stride = 2 if spatial_size > 1 else 1
+            self.convs2d.append(nn.Conv2d(in_ch, out_ch, kernel_size=3, stride=stride, padding=1))
+            if stride == 2:
+                spatial_size = (spatial_size + 1) // 2
+            in_ch = out_ch
+
+        spatial_out = in_ch * spatial_size * spatial_size
+        self.spatial_drop = nn.Dropout1d(block_dropout) if block_dropout > 0 else nn.Identity()
+
+        in_temporal = spatial_out + 5  # +5 for tof_1..5_broken flags
+        if len(tof_channels) > 0:
+            self.temporal = ConvBranch(in_temporal, tof_channels, kernel_size, block_dropout)
+            self.out_channels = self.temporal.out_channels
+        else:
+            self.temporal = None
+            self.out_channels = in_temporal
+
+    def forward(self, x_tof, mask):
+        # x_tof: (B, 325, T) -> [:, :320, :] are 5x8x8 proximity pixels, [:, 320:, :] are 5 broken flags
+        b, _, t_len = x_tof.shape
+        broken = x_tof[:, 320:, :]  # (B, 5, T)
+
+        # Run 2D convs only on real (unpadded) time steps to avoid wasted compute on left-padding
+        active = mask.squeeze(1).reshape(-1) > 0.0
+        z_all = x_tof[:, :320, :].transpose(1, 2).reshape(b * t_len, 5, 8, 8)
+        z_act = z_all[active]
+
+        if self.use_valid_mask:
+            z_act = torch.cat([z_act, (z_act > 0.0).float()], dim=1)
+        for conv in self.convs2d:
+            z_act = F.relu(conv(z_act))
+        z_act = z_act.flatten(1)
+
+        out = z_act.new_zeros(b * t_len, z_act.shape[1])
+        out[active] = z_act
+        z = out.view(b, t_len, -1).transpose(1, 2)  # (B, spatial_out, T), already 0 on padded steps
+        z = self.spatial_drop(z)
+        feat = torch.cat([z, broken * mask], dim=1)
+
+        if self.temporal is not None:
+            return self.temporal(feat, mask)
+        return feat
+
+
 class EarlyFusionCNN(nn.Module):
     """Single shared CNN branch over concatenated [IMU, ToF, THM] channels."""
 
@@ -83,6 +145,9 @@ class ThreeBranchCNN(nn.Module):
         imu_kernel=3,
         tof_kernel=3,
         thm_kernel=3,
+        tof_mode="feat",
+        tof_conv2d=(16, 32),
+        tof_valid_mask=False,
         fusion="head_tail",
         tail_len=32,
         pool_stride=2,
@@ -98,7 +163,16 @@ class ThreeBranchCNN(nn.Module):
         self.mod_drop = mod_drop
 
         self.imu_branch = ConvBranch(n_imu, imu_channels, imu_kernel, block_dropout)
-        self.tof_branch = ConvBranch(n_tof, tof_channels, tof_kernel, block_dropout)
+        if tof_mode == "raw2d":
+            self.tof_branch = ToF2DBranch(
+                tof_conv2d=tof_conv2d,
+                tof_channels=tof_channels,
+                kernel_size=tof_kernel,
+                use_valid_mask=tof_valid_mask,
+                block_dropout=block_dropout,
+            )
+        else:
+            self.tof_branch = ConvBranch(n_tof, tof_channels, tof_kernel, block_dropout)
         self.thm_branch = ConvBranch(n_thm, thm_channels, thm_kernel, block_dropout)
 
         total_ch = (
@@ -156,8 +230,14 @@ class ThreeBranchCNN(nn.Module):
         has_tof, has_thm = apply_modality_dropout(has_tof, has_thm, self.mod_drop, self.training)
 
         h_imu = self.imu_branch(x_imu, mask)
-        h_tof = self.tof_branch(x_tof, mask) * has_tof[:, None, None]
-        h_thm = self.thm_branch(x_thm, mask) * has_thm[:, None, None]
+        if not self.training and not has_tof.any():
+            h_tof = h_imu.new_zeros(x_imu.shape[0], self.tof_branch.out_channels, x_imu.shape[2])
+        else:
+            h_tof = self.tof_branch(x_tof, mask) * has_tof[:, None, None]
+        if not self.training and not has_thm.any():
+            h_thm = h_imu.new_zeros(x_imu.shape[0], self.thm_branch.out_channels, x_imu.shape[2])
+        else:
+            h_thm = self.thm_branch(x_thm, mask) * has_thm[:, None, None]
 
         flags = torch.stack([has_tof, has_thm], dim=1)
 

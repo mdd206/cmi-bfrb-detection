@@ -17,7 +17,15 @@ sys.path.append(str(ROOT / "src" / "multi_cnn"))
 
 from metric import BFRB_GESTURES, competition_score
 from models import EarlyFusionCNN, ThreeBranchCNN
-from prepare import IMU_COLS, THM_COLS, TOF_COLS, load_processed, make_padded_multi, normalize_branch
+from prepare import (
+    IMU_COLS,
+    THM_COLS,
+    get_tof_cols,
+    load_processed,
+    make_padded_multi,
+    normalize_branch,
+    to_branch_tensors,
+)
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 # Avoid intermittent cuDNN 9.19 CUDNN_STATUS_EXECUTION_FAILED on Windows RTX 3050; keep cuDNN enabled on Linux/Colab
@@ -49,18 +57,23 @@ def fast_competition_score(y_true, y_pred, is_bfrb, merged_map, n_merged):
 
 
 def build_model(n_classes, cfg):
+    n_tof = len(get_tof_cols(cfg["tof_mode"]))
     if cfg["arch"] == "early":
+        if cfg["tof_mode"] == "raw2d":
+            raise ValueError("EarlyFusionCNN does not support --tof-mode raw2d; use --arch three_branch")
         return EarlyFusionCNN(
-            len(IMU_COLS), len(TOF_COLS), len(THM_COLS), n_classes,
+            len(IMU_COLS), n_tof, len(THM_COLS), n_classes,
             channels=cfg["imu_channels"], kernel_size=cfg["imu_kernel"],
             tail_len=cfg["tail_len"], dropout=cfg["dropout"],
             block_dropout=cfg["block_dropout"], mod_drop=cfg["mod_drop"],
         ).to(DEVICE)
     return ThreeBranchCNN(
-        len(IMU_COLS), len(TOF_COLS), len(THM_COLS), n_classes,
+        len(IMU_COLS), n_tof, len(THM_COLS), n_classes,
         imu_channels=cfg["imu_channels"], tof_channels=cfg["tof_channels"],
         thm_channels=cfg["thm_channels"], imu_kernel=cfg["imu_kernel"],
         tof_kernel=cfg["tof_kernel"], thm_kernel=cfg["thm_kernel"],
+        tof_mode=cfg["tof_mode"], tof_conv2d=cfg["tof_conv2d"],
+        tof_valid_mask=cfg["tof_valid_mask"],
         fusion=cfg["fusion"], tail_len=cfg["tail_len"],
         pool_stride=cfg["pool_stride"], rnn_hidden=cfg["rnn_hidden"],
         dropout=cfg["dropout"], block_dropout=cfg["block_dropout"],
@@ -71,19 +84,25 @@ def build_model(n_classes, cfg):
 def train_one_epoch(model, data, y, optimizer, loss_fn, batch_size, metric_meta):
     model.train()
     x_imu, x_tof, x_thm, mask, has_tof, has_thm = data
-    perm = torch.randperm(len(y), device=DEVICE)
+    data_dev = x_imu.device
+    perm = torch.randperm(len(y), device=data_dev)
     loss_sum = 0.0
     preds = []
     for i in range(0, len(y), batch_size):
         idx = perm[i:i + batch_size]
+        idx_y = idx if y.device == data_dev else idx.to(y.device)
         optimizer.zero_grad()
-        logits = model(x_imu[idx], x_tof[idx], x_thm[idx], mask[idx], has_tof[idx], has_thm[idx])
-        loss = loss_fn(logits, y[idx])
+        logits = model(
+            x_imu[idx].to(DEVICE), x_tof[idx].to(DEVICE), x_thm[idx].to(DEVICE),
+            mask[idx].to(DEVICE), has_tof[idx].to(DEVICE), has_thm[idx].to(DEVICE),
+        )
+        loss = loss_fn(logits, y[idx_y])
         loss.backward()
         optimizer.step()
         loss_sum += loss.item() * len(idx)
         preds.append(logits.detach().argmax(dim=1))
-    y_ord = y[perm].cpu().numpy()
+    perm_y = perm if y.device == data_dev else perm.to(y.device)
+    y_ord = y[perm_y].cpu().numpy()
     p_ord = torch.cat(preds, dim=0).cpu().numpy()
     train_score = fast_competition_score(y_ord, p_ord, *metric_meta)[0]
     return loss_sum / len(y), train_score
@@ -99,12 +118,15 @@ def predict_logits(model, data, batch_size=512, imu_only=False):
     outs = []
     for i in range(0, len(x_imu), batch_size):
         s = slice(i, i + batch_size)
-        outs.append(model(x_imu[s], x_tof[s], x_thm[s], mask[s], has_tof[s], has_thm[s]))
+        outs.append(model(
+            x_imu[s].to(DEVICE), x_tof[s].to(DEVICE), x_thm[s].to(DEVICE),
+            mask[s].to(DEVICE), has_tof[s].to(DEVICE), has_thm[s].to(DEVICE),
+        ))
     return torch.cat(outs, dim=0)
 
 
-def evaluate(model, data, y_gpu, y_np, loss_fn, metric_meta, imu_only=False):
-    logits = predict_logits(model, data, imu_only=imu_only)
+def evaluate(model, data, y_gpu, y_np, loss_fn, metric_meta, imu_only=False, eval_batch_size=512):
+    logits = predict_logits(model, data, batch_size=eval_batch_size, imu_only=imu_only)
     loss = loss_fn(logits, y_gpu).item()
     probs = logits.softmax(dim=1).cpu().numpy()
     scores = fast_competition_score(y_np, probs.argmax(axis=1), *metric_meta)
@@ -120,6 +142,7 @@ def train_fold(tr_data, y_tr_np, va_data, y_va_np, n_classes, metric_meta, cfg):
     model = build_model(n_classes, cfg)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     loss_fn = nn.CrossEntropyLoss(label_smoothing=cfg["label_smoothing"])
+    eval_bs = 128 if cfg["tof_mode"] == "raw2d" else 512
 
     history = []
     best_sel, best_state, best_full_probs, best_imu_probs, wait = -1.0, None, None, None, 0
@@ -129,10 +152,10 @@ def train_fold(tr_data, y_tr_np, va_data, y_va_np, n_classes, metric_meta, cfg):
             model, tr_data, y_tr, optimizer, loss_fn, cfg["batch_size"], metric_meta
         )
         va_loss, (va_full, va_full_bin, va_full_mac), full_probs = evaluate(
-            model, va_data, y_va, y_va_np, loss_fn, metric_meta, imu_only=False
+            model, va_data, y_va, y_va_np, loss_fn, metric_meta, imu_only=False, eval_batch_size=eval_bs
         )
         _, (va_imu, va_imu_bin, va_imu_mac), imu_probs = evaluate(
-            model, va_data, y_va, y_va_np, loss_fn, metric_meta, imu_only=True
+            model, va_data, y_va, y_va_np, loss_fn, metric_meta, imu_only=True, eval_batch_size=eval_bs
         )
         va_mean = 0.5 * (va_full + va_imu)
         # Select checkpoint by val_full when mod_drop == 0, and by val_mean when mod_drop > 0
@@ -164,7 +187,9 @@ def train_fold(tr_data, y_tr_np, va_data, y_va_np, n_classes, metric_meta, cfg):
 
     model.load_state_dict(best_state)
     # Exact eval-mode train score/loss once at the best epoch for the fold summary
-    best_tr_loss, (best_tr_score, _, _), _ = evaluate(model, tr_data, y_tr, y_tr_np, loss_fn, metric_meta)
+    best_tr_loss, (best_tr_score, _, _), _ = evaluate(
+        model, tr_data, y_tr, y_tr_np, loss_fn, metric_meta, eval_batch_size=eval_bs
+    )
     best_row = max(history, key=lambda h: h["val_score"])
     best_row["train_loss"] = best_tr_loss
     best_row["train_score"] = best_tr_score
@@ -185,25 +210,45 @@ def run_cv(dev_arrays, test_arrays, labels, fold_ids, gestures, metric_meta, cfg
     n_params = 0
     unique_folds = sorted(np.unique(fold_ids))
 
+    # Fit raw2d tensors directly on GPU when VRAM >= 10 GB (e.g. Colab T4 15 GB); fall back to CPU on smaller GPUs
+    if cfg["tof_mode"] == "raw2d" and DEVICE == "cuda":
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+        tensor_dev = DEVICE if vram_gb >= 10.0 else "cpu"
+    else:
+        tensor_dev = DEVICE
+    eval_bs = 128 if cfg["tof_mode"] == "raw2d" else 512
+
     for k in unique_folds:
         start = time.time()
         tr, va = fold_ids != k, fold_ids == k
 
-        imu_tr, imu_va, imu_te = normalize_branch(X_imu[tr], X_imu[va], X_imu_t, device=DEVICE)
-        tof_tr, tof_va, tof_te = normalize_branch(X_tof[tr], X_tof[va], X_tof_t, device=DEVICE)
-        thm_tr, thm_va, thm_te = normalize_branch(X_thm[tr], X_thm[va], X_thm_t, device=DEVICE)
+        if cfg["holdout"]:
+            imu_tr, imu_va, imu_te = normalize_branch(X_imu[tr], X_imu[va], X_imu_t, device=tensor_dev)
+            thm_tr, thm_va, thm_te = normalize_branch(X_thm[tr], X_thm[va], X_thm_t, device=tensor_dev)
+            if cfg["tof_mode"] == "raw2d":
+                tof_tr, tof_va, tof_te = to_branch_tensors(X_tof[tr], X_tof[va], X_tof_t, device=tensor_dev)
+            else:
+                tof_tr, tof_va, tof_te = normalize_branch(X_tof[tr], X_tof[va], X_tof_t, device=tensor_dev)
+        else:
+            imu_tr, imu_va = normalize_branch(X_imu[tr], X_imu[va], device=tensor_dev)
+            thm_tr, thm_va = normalize_branch(X_thm[tr], X_thm[va], device=tensor_dev)
+            if cfg["tof_mode"] == "raw2d":
+                tof_tr, tof_va = to_branch_tensors(X_tof[tr], X_tof[va], device=tensor_dev)
+            else:
+                tof_tr, tof_va = normalize_branch(X_tof[tr], X_tof[va], device=tensor_dev)
+            imu_te = tof_te = thm_te = None
 
         tr_data = (
             imu_tr, tof_tr, thm_tr,
-            torch.from_numpy(mask[tr]).to(DEVICE),
-            torch.from_numpy(has_tof[tr]).to(DEVICE),
-            torch.from_numpy(has_thm[tr]).to(DEVICE),
+            torch.from_numpy(mask[tr]).to(tensor_dev),
+            torch.from_numpy(has_tof[tr]).to(tensor_dev),
+            torch.from_numpy(has_thm[tr]).to(tensor_dev),
         )
         va_data = (
             imu_va, tof_va, thm_va,
-            torch.from_numpy(mask[va]).to(DEVICE),
-            torch.from_numpy(has_tof[va]).to(DEVICE),
-            torch.from_numpy(has_thm[va]).to(DEVICE),
+            torch.from_numpy(mask[va]).to(tensor_dev),
+            torch.from_numpy(has_tof[va]).to(tensor_dev),
+            torch.from_numpy(has_thm[va]).to(tensor_dev),
         )
 
         model, history, full_probs, imu_probs = train_fold(
@@ -216,12 +261,12 @@ def run_cv(dev_arrays, test_arrays, labels, fold_ids, gestures, metric_meta, cfg
         if cfg["holdout"]:
             te_data = (
                 imu_te, tof_te, thm_te,
-                torch.from_numpy(mask_t).to(DEVICE),
-                torch.from_numpy(has_tof_t).to(DEVICE),
-                torch.from_numpy(has_thm_t).to(DEVICE),
+                torch.from_numpy(mask_t).to(tensor_dev),
+                torch.from_numpy(has_tof_t).to(tensor_dev),
+                torch.from_numpy(has_thm_t).to(tensor_dev),
             )
-            test_full += predict_logits(model, te_data, imu_only=False).softmax(dim=1).cpu().numpy() / len(unique_folds)
-            test_imu += predict_logits(model, te_data, imu_only=True).softmax(dim=1).cpu().numpy() / len(unique_folds)
+            test_full += predict_logits(model, te_data, batch_size=eval_bs, imu_only=False).softmax(dim=1).cpu().numpy() / len(unique_folds)
+            test_imu += predict_logits(model, te_data, batch_size=eval_bs, imu_only=True).softmax(dim=1).cpu().numpy() / len(unique_folds)
 
         histories += [{"fold": k, **h} for h in history]
         best = max(history, key=lambda h: h["val_score"])
@@ -266,9 +311,12 @@ def build_metric_meta(gestures):
 def main():
     parser = argparse.ArgumentParser(description="Multimodal 1D CNN (IMU + ToF + THM) 5-fold CV")
     parser.add_argument("--arch", default="three_branch", choices=["early", "three_branch"])
+    parser.add_argument("--tof-mode", default="feat", choices=["feat", "raw", "raw2d"])
+    parser.add_argument("--tof-conv2d", type=int, nargs="+", default=[16, 32])
+    parser.add_argument("--tof-valid-mask", action="store_true")
     parser.add_argument("--fusion", default="head_tail", choices=["head_tail", "bilstm"])
     parser.add_argument("--imu-channels", type=int, nargs="+", default=[128, 256])
-    parser.add_argument("--tof-channels", type=int, nargs="+", default=[64, 128])
+    parser.add_argument("--tof-channels", type=int, nargs="*", default=[64, 128])
     parser.add_argument("--thm-channels", type=int, nargs="+", default=[32, 64])
     parser.add_argument("--imu-kernel", type=int, default=3)
     parser.add_argument("--tof-kernel", type=int, default=3)
@@ -301,7 +349,7 @@ def main():
     log.info(f"{cfg} | device: {DEVICE}")
 
     t0 = time.time()
-    df, folds = load_processed(ROOT)
+    df, folds = load_processed(ROOT, tof_mode=cfg["tof_mode"])
     dev = folds[folds["split"] == "train"].reset_index(drop=True)
     test = folds[folds["split"] == "test"].reset_index(drop=True)
     gestures = sorted(dev["gesture"].unique())
@@ -309,8 +357,8 @@ def main():
     fold_ids = dev["fold"].to_numpy()
     metric_meta = build_metric_meta(gestures)
 
-    dev_arrays = make_padded_multi(df, dev["sequence_id"], cfg["max_len"])
-    test_arrays = make_padded_multi(df, test["sequence_id"], cfg["max_len"])
+    dev_arrays = make_padded_multi(df, dev["sequence_id"], cfg["max_len"], tof_mode=cfg["tof_mode"])
+    test_arrays = make_padded_multi(df, test["sequence_id"], cfg["max_len"], tof_mode=cfg["tof_mode"])
     log.info(f"Loaded tensors in {time.time() - t0:.1f}s | dev: {len(dev)} seqs | holdout: {len(test)} seqs")
 
     summaries, histories = [], []
