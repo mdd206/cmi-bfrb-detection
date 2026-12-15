@@ -4,27 +4,25 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tree.predict import predict
 from tree.route_oof import load_run
-from tree.routing import BROKEN_COLS, missing_all, missing_template, route_probabilities
+from tree.routing import BROKEN_COLS, missing_all, route_probabilities
 from tree.train import run_cv, select_features, validate_folds
 
 
 class TreeTests(unittest.TestCase):
     def test_exact_channel_selection(self):
+        # acc_mag must not be confused with lin_acc_mag when matching channel names
         keep = ["full_mean_lin_acc_mag", "tail32_fft_low_lin_acc_mag",
                 "tail32_corr_angvel_mag_lin_acc_mag", "delta_tail_head_lin_acc_mag"]
         drop = ["full_mean_acc_mag", "full_mean_acc_mag_roll_mean_5",
                 "tail32_std_acc_mag_roll_std_5", "delta_tail_head_acc_dyn_mag",
                 "tail32_fft_mid_acc_dyn_mag", "tail32_mean_acc_jerk"]
-        self.assertEqual(select_features(keep + drop, "no_jerk_acc"), keep)
         self.assertNotIn(keep[2], select_features(keep, "no_angvel"))
         self.assertEqual(select_features(keep + drop, "cnn_like_11"), keep)
 
@@ -40,19 +38,6 @@ class TreeTests(unittest.TestCase):
         flags.iloc[3, 1] = np.nan
         with self.assertRaises(ValueError):
             missing_all(flags)
-
-    def test_predict_raw_mixed_sequences(self):
-        raw = pd.DataFrame({"sequence_id": ["z", "z", "a", "a"], "sequence_counter": [0, 1, 0, 1],
-                            "subject": "s", "acc_x": 0., "acc_y": 0., "acc_z": 9.81,
-                            "rot_w": 1., "rot_x": 0., "rot_y": 0., "rot_z": 0.,
-                            "thm_1": [26., 27., np.nan, np.nan]})
-        demo = pd.DataFrame({"subject": ["s"], "handedness": [1]})
-        with patch("tree.predict.predict_folds", side_effect=[["i"], ["f"]]) as models:
-            result = predict(raw, demo, "imu", "full")
-            self.assertEqual(result.to_dict("list"), {"sequence_id": ["z", "a"],
-                                                     "source": ["full", "imu"], "pred": ["f", "i"]})
-            template = missing_template()
-            np.testing.assert_array_equal(models.call_args_list[0].args[1][template.index].iloc[0], template)
 
     def test_subject_isolation_and_parallel_cv(self):
         folds = pd.DataFrame({"sequence_id": list("abcdef"), "subject": list("aabbcc"),
@@ -81,7 +66,7 @@ class TreeTests(unittest.TestCase):
             dev.iloc[::-1].assign(pred=["y", "x"]).to_csv(f"{prefix}_oof.csv")
             np.save(f"{prefix}_oof_probs.npy", np.eye(2)[::-1])
             classes = np.array(["x", "y"])
-            _, probs, _ = load_run(prefix, dev, classes, False)
+            _, probs = load_run(prefix, dev, classes, False)
             np.testing.assert_array_equal(probs, np.eye(2))
             with self.assertRaises(ValueError):
                 load_run(prefix, dev.assign(fold=0), classes, False)

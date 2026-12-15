@@ -26,14 +26,12 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from metric import competition_score
 from tree.build_features import CORR_PAIRS
-from tree.routing import missing_template
 
 log = logging.getLogger("tree")
 
 ROT_RAW_KEYS = ("rot_w", "rot_x", "rot_y", "rot_z")
 ROT_EULER_KEYS = ("rot_roll", "rot_pitch", "rot_yaw", "rot_ang_vel")
 ANGVEL_KEYS = ("angvel_x", "angvel_y", "angvel_z", "angvel_mag")
-JERK_ACC_KEYS = ("acc_jerk", "acc_mag", "acc_dyn_mag", "acc_mag_roll_mean_5", "acc_mag_roll_std_5")
 CORR_CHANNELS = {f"tail32_corr_{a}_{b}": (a, b) for a, b in CORR_PAIRS}
 
 
@@ -55,45 +53,25 @@ def _has_channel(col, keys):
 
 
 def select_features(all_cols, feature_set):
-    """Select feature subset for controlled ablation experiments."""
+    """Select one of the IMU feature sets A-E in Table 4.1 of the report."""
     cols = [c for c in all_cols if c != "sequence_id"]
 
-    if feature_set == "all":
+    if feature_set == "all":  # A
         return cols
-    if feature_set == "no_rot":
-        return [c for c in cols if not _has_channel(c, ROT_RAW_KEYS)]
-    if feature_set == "no_rot_euler":
+    if feature_set == "no_rot_euler":  # B
         drop = ROT_RAW_KEYS + ROT_EULER_KEYS
         return [c for c in cols if not _has_channel(c, drop)]
-    if feature_set == "no_rot_euler_yaw_only":
-        drop = ROT_RAW_KEYS + ("rot_yaw",)
-        return [c for c in cols if not _has_channel(c, drop)]
-    if feature_set == "full_only":
+    if feature_set == "full_only":  # C
         drop = ROT_RAW_KEYS + ROT_EULER_KEYS
         return [
             c for c in cols
             if (c in ("seq_len", "rot_missing") or c.startswith("full_"))
             and not _has_channel(c, drop)
         ]
-    if feature_set == "no_angvel":
+    if feature_set == "no_angvel":  # D
         drop = ROT_RAW_KEYS + ROT_EULER_KEYS + ANGVEL_KEYS
         return [c for c in cols if not _has_channel(c, drop)]
-    if feature_set == "no_jerk_acc":
-        drop = ROT_RAW_KEYS + ROT_EULER_KEYS + JERK_ACC_KEYS
-        return [c for c in cols if not _has_channel(c, drop)]
-    if feature_set == "no_spectral":
-        drop = ROT_RAW_KEYS + ROT_EULER_KEYS
-        return [
-            c for c in cols
-            if not _has_channel(c, drop) and "_fft_" not in c and "_zcr_" not in c
-        ]
-    if feature_set == "no_corr":
-        drop = ROT_RAW_KEYS + ROT_EULER_KEYS
-        return [
-            c for c in cols
-            if not _has_channel(c, drop) and "_corr_" not in c and "_eratio_" not in c
-        ]
-    if feature_set == "cnn_like_11":
+    if feature_set == "cnn_like_11":  # E
         # CNN1D core signals plus lin_acc_mag and sequence length.
         keep = (
             "seq_len", "rot_missing",
@@ -132,9 +110,7 @@ def make_model(cfg):
             max_bins=cfg.get("max_bins", 255),
             max_features=float(cfg["max_features"]),
             class_weight=cw,
-            early_stopping=cfg["early_stopping"],
-            n_iter_no_change=20,
-            validation_fraction=0.1,
+            early_stopping=False,
             random_state=cfg["seed"],
         )
     raise ValueError(f"Unknown model: {cfg['model']}")
@@ -168,16 +144,9 @@ def run_cv(table, folds, feature_cols, cfg, *, output_prefix=None):
         X_test = idx_table.loc[test["sequence_id"], feature_cols].to_numpy(dtype=np.float32)
     test_probs = np.zeros((len(test), len(gestures)), dtype=np.float64)
     oof_probs = np.full((len(dev), len(gestures)), np.nan)
-    simulate = cfg.get("simulate_missing", False)
     save_models = cfg.get("save_models", False)
-    if (simulate or save_models) and output_prefix is None:
-        raise ValueError("Output prefix required for simulated predictions or saved models")
-    if simulate:
-        template = missing_template()
-        aux_idx = pd.Index(feature_cols).get_indexer(template.index)
-        if (aux_idx < 0).any():
-            raise ValueError("Missing ToF/thermal columns for simulation")
-        masked_probs = np.full_like(oof_probs, np.nan)
+    if save_models and output_prefix is None:
+        raise ValueError("Output prefix required for saved models")
 
     rows = []
     unique_folds = np.unique(fold_ids)
@@ -201,11 +170,6 @@ def run_cv(table, folds, feature_cols, cfg, *, output_prefix=None):
         )
 
         va_probs = model.predict_proba(X_dev[va])
-        if simulate:
-            # Boolean indexing creates a copy. Never change the training or original validation data.
-            masked = X_dev[va]
-            masked[:, aux_idx] = template.to_numpy(dtype=np.float32)
-            masked_probs[va] = model.predict_proba(masked)
         va_pred = va_probs.argmax(axis=1)
         va_score, va_bin, va_mac = competition_score(
             [gestures[i] for i in y_dev[va]], [gestures[i] for i in va_pred]
@@ -238,10 +202,6 @@ def run_cv(table, folds, feature_cols, cfg, *, output_prefix=None):
 
     if not np.isfinite(oof_probs).all() or not np.allclose(oof_probs.sum(axis=1), 1.0):
         raise ValueError("Missing or invalid OOF probabilities")
-    if simulate:
-        if not np.allclose(masked_probs.sum(axis=1), 1.0):
-            raise ValueError("Invalid masked OOF probabilities")
-        np.save(f"{output_prefix}_masked_probs.npy", masked_probs)
     summary = pd.DataFrame(rows)
     oof_pred = oof_probs.argmax(axis=1)
     oof_score, oof_bin, oof_mac = competition_score(
@@ -288,18 +248,13 @@ def main():
     parser.add_argument("--max-bins", type=int, default=255, help="GB histogram bins")
     parser.add_argument("--max-features", default="0.5")
     parser.add_argument("--class-weight", default="none", choices=["none", "balanced"])
-    parser.add_argument("--early-stopping", action="store_true")
     parser.add_argument("--holdout", action="store_true")
-    parser.add_argument("--simulate-missing", action="store_true",
-                        help="Also predict validation rows with all ToF/THM sensors masked")
     parser.add_argument("--save-models", action="store_true", help="Save each fold model and its schema")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fold-jobs", type=int, default=1,
                         help="Parallel folds. Set OMP_NUM_THREADS=1 for parallel GB fits.")
     parser.add_argument("--name", default=None)
     cfg = vars(parser.parse_args())
-    if cfg["simulate_missing"] and not cfg["with_tof"]:
-        parser.error("--simulate-missing requires --with-tof")
     if cfg["fold_jobs"] < 1:
         parser.error("--fold-jobs must be positive")
     if cfg["name"] is None:
