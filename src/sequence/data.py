@@ -50,9 +50,13 @@ def load_steps(root, columns):
     if any(c in JERK_COLS for c in columns):
         read += [c for c in LIN_ACC_COLS if c not in read]
     df = pd.read_parquet(root / "data" / "processed" / "train.parquet", columns=read)
+    return sort_steps(df, add_jerk=any(c in JERK_COLS for c in columns))
+
+
+def sort_steps(df, add_jerk=True):
+    """Sort per-step rows by sequence and time; optionally add jerk (first step of each sequence gets 0)."""
     df = df.sort_values(["sequence_id", "sequence_counter"], kind="mergesort").reset_index(drop=True)
-    if any(c in JERK_COLS for c in columns):
-        # First step of each sequence gets 0
+    if add_jerk:
         df[JERK_COLS] = (
             df.groupby("sequence_id", sort=False)[LIN_ACC_COLS].diff().fillna(0.0).to_numpy(dtype=np.float32)
         )
@@ -114,15 +118,15 @@ def imu_fold_loader(root, dev_ids, test_ids, max_len, holdout, device):
 
     def prepare_fold(tr, va):
         others = (X[va],) if X_test is None else (X[va], X_test)
-        tensors = normalize(X[tr], *others, device=device, add_eps=True)
+        tensors, stats = normalize(X[tr], *others, device=device, add_eps=True)
         x_te = (tensors[2],) if X_test is not None else None
-        return (tensors[0],), (tensors[1],), x_te
+        return (tensors[0],), (tensors[1],), x_te, {"imu": stats}
 
     return prepare_fold
 
 
-def normalize(X_train, *others, device="cpu", add_eps=True):
-    """Z-score each channel with training-fold statistics, padding (NaN) -> 0. Returns (N, C, T) tensors.
+def fit_normalizer(X_train, add_eps=True):
+    """Per-channel (mean, std) of the training fold, ignoring padding (NaN).
 
     add_eps=True divides by std + 1e-6 (IMU models). add_eps=False replaces std < 1e-6 by 1
     (multi-sensor model, some flag channels are constant). Both kept to match the reported runs.
@@ -130,7 +134,18 @@ def normalize(X_train, *others, device="cpu", add_eps=True):
     mean = np.nanmean(X_train, axis=(0, 1)).astype(np.float32)
     std = np.nanstd(X_train, axis=(0, 1)).astype(np.float32)
     std = std + np.float32(1e-6) if add_eps else np.where(std < 1e-6, np.float32(1.0), std)
-    return [to_tensor(np.nan_to_num((X - mean) / std, nan=0.0), device) for X in (X_train, *others)]
+    return mean, std
+
+
+def apply_normalizer(X, mean, std, device="cpu"):
+    """Z-score with saved statistics, padding (NaN) -> 0; returns an (N, C, T) tensor."""
+    return to_tensor(np.nan_to_num((X - mean) / std, nan=0.0), device)
+
+
+def normalize(X_train, *others, device="cpu", add_eps=True):
+    """Z-score with training-fold statistics. Returns ((N, C, T) tensors, (mean, std))."""
+    mean, std = fit_normalizer(X_train, add_eps)
+    return [apply_normalizer(X, mean, std, device) for X in (X_train, *others)], (mean, std)
 
 
 def to_tensor(X, device="cpu"):

@@ -36,18 +36,37 @@ from sequence.data import (
 from sequence.models import EarlyFusionCNN, ThreeBranchCNN
 from sequence.trainer import DEVICE, ROOT, add_common_args, load_split, run
 
-# Avoid intermittent CUDNN_STATUS_EXECUTION_FAILED (cuDNN 9.19, RTX 3050 on Windows)
-if sys.platform == "win32":
-    torch.backends.cudnn.enabled = False
+
+def tof_columns(cfg):
+    return TOF_RAW_CHANNELS if cfg["tof_mode"] == "raw2d" else TOF_FEAT_CHANNELS
 
 
-def load_inputs(sequence_ids, tof_cols, df, cfg):
+def load_inputs(sequence_ids, df, cfg):
     """Padded (imu, tof, thm, mask, has_tof, has_thm) arrays for the given sequences."""
-    imu, tof, thm, mask = pad_sequences(df, sequence_ids, [IMU_CHANNELS, tof_cols, THM_CHANNELS], cfg["max_len"])
+    imu, tof, thm, mask = pad_sequences(df, sequence_ids, [IMU_CHANNELS, tof_columns(cfg), THM_CHANNELS],
+                                        cfg["max_len"])
     has_tof, has_thm = sensor_present(tof, mask), sensor_present(thm, mask)
     if cfg["tof_mode"] == "raw2d":
         tof = tof_proximity(tof)
     return imu, tof, thm, mask, has_tof, has_thm
+
+
+def build_model(cfg, n_classes):
+    n_tof = len(tof_columns(cfg))
+    if cfg["arch"] == "early":
+        return EarlyFusionCNN(len(IMU_CHANNELS), n_tof, len(THM_CHANNELS), n_classes, cfg["imu_channels"],
+                              cfg["kernel_size"], cfg["tail_len"], cfg["dropout"], cfg["block_dropout"],
+                              cfg["mod_drop"])
+    return ThreeBranchCNN(len(IMU_CHANNELS), n_tof, len(THM_CHANNELS), n_classes,
+                          cfg["imu_channels"], cfg["tof_channels"], cfg["thm_channels"], cfg["kernel_size"],
+                          cfg["tof_mode"], cfg["tof_conv2d"], cfg["tof_valid_mask"], cfg["bilstm_hidden"],
+                          cfg["pool_stride"], cfg["tail_len"], cfg["dropout"], cfg["block_dropout"],
+                          cfg["mod_drop"])
+
+
+def imu_only(x):
+    """Switch ToF and thermal off: has_tof = has_thm = 0."""
+    return (*x[:4], torch.zeros_like(x[4]), torch.zeros_like(x[5]))
 
 
 def main():
@@ -67,8 +86,12 @@ def main():
     parser.add_argument("--bilstm-hidden", type=int, default=0,
                         help="hidden size per direction of a shared BiLSTM before head_tail (0 = none)")
     parser.add_argument("--pool-stride", type=int, default=2, help="steps averaged before the BiLSTM")
+    parser.add_argument("--no-cudnn", action="store_true",
+                        help="disable cuDNN (much slower; for CUDNN_STATUS_EXECUTION_FAILED seen with cuDNN 9.19)")
     add_common_args(parser)
     cfg = vars(parser.parse_args())
+    if cfg["no_cudnn"]:
+        torch.backends.cudnn.enabled = False
     if cfg["arch"] == "early" and cfg["tof_mode"] == "raw2d":
         parser.error("--arch early needs --tof-mode feat")
     raw2d = cfg["tof_mode"] == "raw2d"
@@ -81,10 +104,9 @@ def main():
     cfg["eval_batch_size"] = 128 if raw2d else 512
 
     dev, test = load_split()
-    tof_cols = TOF_RAW_CHANNELS if raw2d else TOF_FEAT_CHANNELS
-    df = load_steps(ROOT, IMU_CHANNELS + tof_cols + THM_CHANNELS)
-    dev_arrays = load_inputs(dev["sequence_id"], tof_cols, df, cfg)
-    test_arrays = load_inputs(test["sequence_id"], tof_cols, df, cfg) if cfg["holdout"] else None
+    df = load_steps(ROOT, IMU_CHANNELS + tof_columns(cfg) + THM_CHANNELS)
+    dev_arrays = load_inputs(dev["sequence_id"], df, cfg)
+    test_arrays = load_inputs(test["sequence_id"], df, cfg) if cfg["holdout"] else None
     del df
 
     # The raw ToF grid is large: on GPUs under 10 GB keep the data on the CPU, move it per batch
@@ -94,36 +116,21 @@ def main():
 
     def prepare_fold(tr, va):
         parts = [(dev_arrays, tr), (dev_arrays, va)] + ([(test_arrays, slice(None))] if test_arrays else [])
-        imu = normalize(*(a[0][i] for a, i in parts), device=data_device, add_eps=False)
-        thm = normalize(*(a[2][i] for a, i in parts), device=data_device, add_eps=False)
-        if raw2d:
+        imu, stats_imu = normalize(*(a[0][i] for a, i in parts), device=data_device, add_eps=False)
+        thm, stats_thm = normalize(*(a[2][i] for a, i in parts), device=data_device, add_eps=False)
+        stats = {"imu": stats_imu, "thm": stats_thm}
+        if raw2d:  # proximity grid is already in [0, 1]
             tof = [to_tensor(a[1][i], data_device) for a, i in parts]
         else:
-            tof = normalize(*(a[1][i] for a, i in parts), device=data_device, add_eps=False)
+            tof, stats["tof"] = normalize(*(a[1][i] for a, i in parts), device=data_device, add_eps=False)
         out = [(imu[j], tof[j], thm[j], *(torch.from_numpy(a[k][i]).to(data_device) for k in (3, 4, 5)))
                for j, (a, i) in enumerate(parts)]
-        return out[0], out[1], (out[2] if test_arrays else None)
+        return out[0], out[1], (out[2] if test_arrays else None), stats
 
     n_classes = dev["gesture"].nunique()
-
-    def build_model():
-        if cfg["arch"] == "early":
-            return EarlyFusionCNN(len(IMU_CHANNELS), len(tof_cols), len(THM_CHANNELS), n_classes,
-                                  cfg["imu_channels"], cfg["kernel_size"], cfg["tail_len"], cfg["dropout"],
-                                  cfg["block_dropout"], cfg["mod_drop"])
-        return ThreeBranchCNN(len(IMU_CHANNELS), len(tof_cols), len(THM_CHANNELS), n_classes,
-                              cfg["imu_channels"], cfg["tof_channels"], cfg["thm_channels"], cfg["kernel_size"],
-                              cfg["tof_mode"], cfg["tof_conv2d"], cfg["tof_valid_mask"], cfg["bilstm_hidden"],
-                              cfg["pool_stride"], cfg["tail_len"], cfg["dropout"], cfg["block_dropout"],
-                              cfg["mod_drop"])
-
-    def imu_only(x):
-        """has_tof = has_thm = 0."""
-        return (*x[:4], torch.zeros_like(x[4]), torch.zeros_like(x[5]))
-
     views = {"": lambda x: x, "imu": imu_only}
     select = ["", "imu"] if cfg["mod_drop"] > 0 else [""]
-    run("multi", cfg, build_model, prepare_fold, len(test), views, select)
+    run("multi", cfg, lambda: build_model(cfg, n_classes), prepare_fold, len(test), views, select)
 
 
 if __name__ == "__main__":
