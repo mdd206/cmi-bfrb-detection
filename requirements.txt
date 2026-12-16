@@ -1,8 +1,11 @@
-numpy
-pandas
-matplotlib
-scikit-learn
-scipy
-torch
-pyarrow
-ipykernel
+# Python 3.11
+numpy==2.4.6
+pandas==3.0.6
+pyarrow==26.0.1
+scipy==1.17.1
+scikit-learn==1.9.1
+joblib==1.6.0
+matplotlib==3.11.2
+# GPU build used: 2.15.0+cu132 (install from the PyTorch CUDA 13.2 index)
+torch==2.15.0
+ipykernel==7.3.0
