@@ -152,6 +152,7 @@ class ThreeBranchCNN(nn.Module):
         tail_len=32,
         pool_stride=2,
         rnn_hidden=128,
+        rnn_proj=0,
         dropout=0.3,
         block_dropout=0.2,
         mod_drop=0.0,
@@ -183,10 +184,19 @@ class ThreeBranchCNN(nn.Module):
 
         if fusion == "head_tail":
             fc_in = 2 * total_ch + 2  # +2 for [has_tof, has_thm] flags
+            self.rnn_proj = None
             self.rnn = None
         elif fusion == "bilstm":
+            rnn_in = total_ch + 2
+            if rnn_proj > 0:
+                self.rnn_proj = nn.Conv1d(rnn_in, rnn_proj, kernel_size=1)
+                self.rnn_norm = nn.LayerNorm(rnn_proj)
+                self.rnn_proj_drop = nn.Dropout1d(block_dropout) if block_dropout > 0 else nn.Identity()
+                rnn_in = rnn_proj
+            else:
+                self.rnn_proj = None
             self.rnn = nn.LSTM(
-                input_size=total_ch + 2,
+                input_size=rnn_in,
                 hidden_size=rnn_hidden,
                 num_layers=1,
                 batch_first=True,
@@ -249,6 +259,11 @@ class ThreeBranchCNN(nn.Module):
         else:
             flags_t = flags.unsqueeze(-1).expand(-1, -1, h_imu.shape[2]) * mask
             h = torch.cat([h_imu, h_tof, h_thm, flags_t], dim=1)
+            if self.rnn_proj is not None:
+                h = self.rnn_proj(h)
+                h = self.rnn_norm(h.transpose(1, 2)).transpose(1, 2)
+                h = F.relu(h) * mask
+                h = self.rnn_proj_drop(h)
             h_rnn, mask_rnn = self._run_bilstm(h, mask)
             eff_tail = max(1, self.tail_len // self.pool_stride)
             feat = head_tail_pool(h_rnn, mask_rnn, eff_tail)

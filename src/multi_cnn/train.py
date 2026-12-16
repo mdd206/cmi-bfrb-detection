@@ -76,6 +76,7 @@ def build_model(n_classes, cfg):
         tof_valid_mask=cfg["tof_valid_mask"],
         fusion=cfg["fusion"], tail_len=cfg["tail_len"],
         pool_stride=cfg["pool_stride"], rnn_hidden=cfg["rnn_hidden"],
+        rnn_proj=cfg["rnn_proj"],
         dropout=cfg["dropout"], block_dropout=cfg["block_dropout"],
         mod_drop=cfg["mod_drop"],
     ).to(DEVICE)
@@ -324,6 +325,7 @@ def main():
     parser.add_argument("--tail-len", type=int, default=32)
     parser.add_argument("--pool-stride", type=int, default=2)
     parser.add_argument("--rnn-hidden", type=int, default=128)
+    parser.add_argument("--rnn-proj", type=int, default=0)
     parser.add_argument("--mod-drop", type=float, default=0.0)
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--block-dropout", type=float, default=0.2)
