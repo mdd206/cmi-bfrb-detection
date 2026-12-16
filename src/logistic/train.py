@@ -4,6 +4,7 @@ Same protocol as src/tree/train.py:
 - 5-fold CV on split == "train" (folds/folds.csv), metric from src/metric.py
 - Saves _oof.csv (sequence_id, fold, gesture, pred), _oof_probs.npy (and _test_probs.npy if --holdout)
   in outputs/logistic/
+- --save-models also saves each fold model as _fold<k>.joblib (same format as src/tree/train.py)
 """
 
 import argparse
@@ -12,8 +13,10 @@ import sys
 import time
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import QuantileTransformer, RobustScaler, StandardScaler
@@ -52,7 +55,7 @@ def make_model(cfg):
     raise ValueError(f"Unknown preprocess: {prep}")
 
 
-def run_cv(table, folds, feature_cols, cfg):
+def run_cv(table, folds, feature_cols, cfg, output_prefix=None):
     dev = folds[folds["split"] == "train"].reset_index(drop=True)
     test = folds[folds["split"] == "test"].reset_index(drop=True)
     gestures = sorted(dev["gesture"].unique())
@@ -71,6 +74,10 @@ def run_cv(table, folds, feature_cols, cfg):
         tr, va = fold_ids != k, fold_ids == k
         model = make_model(cfg)
         model.fit(X[tr], y[tr])
+        if cfg["save_models"]:
+            joblib.dump(dict(model=model, features=list(feature_cols), gestures=gestures,
+                             fold=int(k), sklearn=sklearn.__version__),
+                        f"{output_prefix}_fold{k}.joblib", compress=3)
 
         tr_score, _, _ = competition_score(y[tr], model.predict(X[tr]))
         # classes_ is sorted, so the columns match the order of gestures
@@ -116,6 +123,7 @@ def main():
     parser.add_argument(
         "--with-tof", action="store_true", help="Add ToF and thermal features from tof_tabular.parquet"
     )
+    parser.add_argument("--save-models", action="store_true", help="Save each fold model and its schema")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--name", default="logistic_base")
     cfg = vars(parser.parse_args())
@@ -142,9 +150,10 @@ def main():
         feature_cols.extend(tof.columns.drop("sequence_id"))
     log.info(f"{cfg} | n_features={len(feature_cols)}")
 
-    summary, oof_df, oof_probs, test_probs = run_cv(table, folds, feature_cols, cfg)
+    summary, oof_df, oof_probs, test_probs = run_cv(table, folds, feature_cols, cfg, output_prefix=prefix)
 
-    summary.assign(**{k: str(v) for k, v in cfg.items()}).to_csv(f"{prefix}_summary.csv", index=False)
+    summary.assign(**{k: str(v) for k, v in cfg.items()}, sklearn_version=sklearn.__version__).to_csv(
+        f"{prefix}_summary.csv", index=False)
     oof_df.to_csv(f"{prefix}_oof.csv", index=False)
     np.save(f"{prefix}_oof_probs.npy", oof_probs)
     if cfg["holdout"]:
