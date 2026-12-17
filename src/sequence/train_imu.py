@@ -21,6 +21,11 @@ from sequence.models import IMUModel
 from sequence.trainer import DEVICE, ROOT, add_common_args, load_split, run
 
 
+def build_model(cfg, n_classes):
+    return IMUModel(len(IMU_CHANNELS), n_classes, cfg["channels"], cfg["kernel_size"], cfg["block_dropout"],
+                    cfg["maxpool"], cfg["bilstm_hidden"], cfg["pool_stride"], cfg["tail_len"], cfg["dropout"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--channels", type=int, nargs="+", default=[128, 256], help="Conv1d widths")
@@ -43,13 +48,7 @@ def main():
     prepare_fold = imu_fold_loader(ROOT, dev["sequence_id"], test["sequence_id"], cfg["max_len"],
                                    cfg["holdout"], DEVICE)
     n_classes = dev["gesture"].nunique()
-
-    def build_model():
-        return IMUModel(len(IMU_CHANNELS), n_classes, cfg["channels"], cfg["kernel_size"],
-                        cfg["block_dropout"], cfg["maxpool"], cfg["bilstm_hidden"], cfg["pool_stride"],
-                        cfg["tail_len"], cfg["dropout"])
-
-    run("imu", cfg, build_model, prepare_fold, len(test))
+    run("imu", cfg, lambda: build_model(cfg, n_classes), prepare_fold, len(test))
 
 
 if __name__ == "__main__":

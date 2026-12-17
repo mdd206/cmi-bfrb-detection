@@ -5,9 +5,12 @@
   "" (all sensors) and "imu" (ToF and thermal off); the mean score of the `select` views
   picks the best epoch.
 - OOF and holdout probabilities are averaged over seeds (holdout also over the 5 fold models).
+- --save-models saves every fold x seed model to models/<subdir>/ (see save_model).
 """
 
+import json
 import logging
+import shutil
 import time
 from pathlib import Path
 
@@ -37,6 +40,7 @@ def add_common_args(parser):
     parser.add_argument("--holdout", action="store_true",
                         help="also score the untouched test subjects (only for the final configuration)")
     parser.add_argument("--name", default=None, help="prefix of the output files")
+    parser.add_argument("--save-models", action="store_true", help="save the weights of every fold and seed")
 
 
 def start_run(subdir, cfg):
@@ -143,9 +147,18 @@ def train_fold(build_model, train, val, gestures, cfg, views, select):
     return model, history, best_probs
 
 
-def cross_validate(build_model, prepare_fold, labels, fold_ids, gestures, cfg, views, select, n_test):
+def save_model(path, model, epoch, stats):
+    """Weights, best epoch and the training-fold normalization statistics {name: (mean, std)}."""
+    torch.save({"state_dict": {k: v.cpu() for k, v in model.state_dict().items()}, "epoch": int(epoch),
+                "norm": {name: {"mean": torch.from_numpy(m), "std": torch.from_numpy(s)}
+                         for name, (m, s) in stats.items()}}, path)
+
+
+def cross_validate(build_model, prepare_fold, labels, fold_ids, gestures, cfg, views, select, n_test,
+                   save_prefix=None):
     """5-fold CV for one seed. prepare_fold(train_mask, val_mask) returns normalized train,
-    validation and holdout inputs (holdout is None without --holdout)."""
+    validation and holdout inputs (holdout is None without --holdout) and the normalization
+    statistics. With save_prefix, each model is saved as <save_prefix>_s<seed>_f<fold>.pt."""
     folds = sorted(np.unique(fold_ids))
     oof = {v: np.zeros((len(labels), len(gestures))) for v in views}
     test = {v: np.zeros((n_test, len(gestures))) for v in views}
@@ -154,10 +167,13 @@ def cross_validate(build_model, prepare_fold, labels, fold_ids, gestures, cfg, v
     for k in folds:
         start = time.time()
         tr, va = fold_ids != k, fold_ids == k
-        x_tr, x_va, x_te = prepare_fold(tr, va)
+        x_tr, x_va, x_te, stats = prepare_fold(tr, va)
         model, history, probs = train_fold(build_model, (x_tr, labels[tr]), (x_va, labels[va]),
                                            gestures, cfg, views, select)
         n_params = sum(p.numel() for p in model.parameters())
+        best = max(history, key=lambda h: h["select_score"])
+        if save_prefix is not None:
+            save_model(f"{save_prefix}_s{cfg['seed']}_f{k}.pt", model, best["epoch"], stats)
         for v, transform in views.items():
             oof[v][va] = probs[v]
             if x_te is not None:
@@ -165,7 +181,6 @@ def cross_validate(build_model, prepare_fold, labels, fold_ids, gestures, cfg, v
                 test[v] += logits.softmax(dim=1).cpu().numpy() / len(folds)
 
         histories += [{"fold": k, **h} for h in history]
-        best = max(history, key=lambda h: h["select_score"])
         rows.append({"fold": k, **best})
         view_msg = " | ".join(
             f"{v or 'val'} {best[_col(v, 'score')]:.4f} (bin {best[_col(v, 'binary_f1')]:.4f},"
@@ -189,6 +204,7 @@ def run(subdir, cfg, build_model, prepare_fold, n_test, views=None, select=None)
 
     Files: <prefix>.log, _summary.csv (best epoch of each fold and seed), _history.csv, and per
     view (prefix "" or "imu_"): _oof.csv, _oof_probs.npy, _test_probs.npy. Also adds one row to results.csv.
+    With --save-models, models/<subdir>/ gets the .pt files, _config.json and copies of the log and summary.
     """
     views = views or {"": lambda x: x}
     select = select or [""]
@@ -199,12 +215,19 @@ def run(subdir, cfg, build_model, prepare_fold, n_test, views=None, select=None)
     test_labels = test["gesture"].map({g: i for i, g in enumerate(gestures)}).to_numpy()
     fold_ids = dev["fold"].to_numpy()
 
+    save_prefix = None
+    if cfg["save_models"]:
+        save_prefix = ROOT / "models" / subdir / prefix.name
+        save_prefix.parent.mkdir(parents=True, exist_ok=True)
+        with open(f"{save_prefix}_config.json", "w", encoding="utf-8") as f:
+            json.dump({"model": subdir, "cfg": cfg, "gestures": gestures.tolist()}, f, indent=2)
+
     summaries, histories, oofs, tests, n_params = [], [], [], [], 0
     for seed in cfg["seeds"]:
         log.info(f"===== Seed {seed}")
         summary, history, oof, test_probs, n_params = cross_validate(
             build_model, prepare_fold, labels, fold_ids, gestures, {**cfg, "seed": seed},
-            views, select, n_test)
+            views, select, n_test, save_prefix)
         summaries.append(summary.assign(seed=seed))
         histories.append(history.assign(seed=seed))
         oofs.append(oof)
@@ -247,4 +270,8 @@ def run(subdir, cfg, build_model, prepare_fold, n_test, views=None, select=None)
         rows = pd.concat([pd.read_csv(results_path), rows], ignore_index=True)
     rows.to_csv(results_path, index=False)
     log.info(f"Saved {prefix}_* and updated {results_path}")
+    if save_prefix is not None:
+        log.info(f"Saved models to {save_prefix}_*")
+        for suffix in (".log", "_summary.csv"):
+            shutil.copy(f"{prefix}{suffix}", f"{save_prefix}{suffix}")
 
