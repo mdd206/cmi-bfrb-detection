@@ -30,30 +30,26 @@ def load_run(prefix, dev, classes, with_tof):
         raise ValueError(f"Fold or gesture mismatch for {prefix}")
     order = oof.index.get_indexer(dev.index)
 
-    def read_probs(kind):
-        probs = np.load(f"{prefix}_{kind}_probs.npy")
-        if (probs.shape != (len(dev), len(classes)) or not np.allclose(probs.sum(axis=1), 1)
-                or (probs < 0).any()):
-            raise ValueError(f"Invalid probabilities for {prefix}")
-        return probs[order]
-
-    probs = read_probs("oof")
+    probs = np.load(f"{prefix}_oof_probs.npy")
+    if (probs.shape != (len(dev), len(classes)) or not np.allclose(probs.sum(axis=1), 1)
+            or (probs < 0).any()):
+        raise ValueError(f"Invalid probabilities for {prefix}")
+    probs = probs[order]
     if not np.array_equal(classes[probs.argmax(axis=1)], oof.loc[dev.index, "pred"]):
         raise ValueError(f"Unexpected probability order for {prefix}")
-    masked = read_probs("masked") if with_tof and Path(f"{prefix}_masked_probs.npy").exists() else None
-    return summary.iloc[0], probs, masked
+    return summary.iloc[0], probs
 
 
 def evaluate(dev, tof, imu_run, full_run, out_dir):
     classes = np.array(sorted(dev["gesture"].unique()))
-    imu_cfg, imu, _ = load_run(imu_run, dev, classes, False)
-    full_cfg, full, masked = load_run(full_run, dev, classes, True)
+    imu_cfg, imu = load_run(imu_run, dev, classes, False)
+    full_cfg, full = load_run(full_run, dev, classes, True)
     keys = ["model", "feature_set", "seed", "max_features", "max_depth",
             "min_samples_leaf", "class_weight"]
     if imu_cfg.model == "rf":
         keys.append("n_estimators")
     else:
-        keys.extend(["max_iter", "lr", "max_leaf_nodes", "max_bins", "l2", "early_stopping"])
+        keys.extend(["max_iter", "lr", "max_leaf_nodes", "max_bins", "l2"])
     if "sklearn_version" in imu_cfg and "sklearn_version" in full_cfg:
         keys.append("sklearn_version")
     for key in keys:
@@ -65,19 +61,6 @@ def evaluate(dev, tof, imu_run, full_run, out_dir):
     missing = missing_all(tof)
     routed = route_probabilities(tof, imu, full)
     predictions = {"imu": imu, "full": full, "routed": routed}
-    if masked is not None:
-        predictions["full_masked"] = masked
-        # Compare only sequences with real auxiliary data before masking.
-        subjects = []
-        for subject, pos in dev.groupby("subject").indices.items():
-            pos = pos[~missing[pos]]
-            if not len(pos):
-                continue
-            y = dev["gesture"].to_numpy()[pos]
-            score_imu = competition_score(y, classes[imu[pos].argmax(axis=1)])[0]
-            score_masked = competition_score(y, classes[masked[pos].argmax(axis=1)])[0]
-            subjects.append(dict(subject=subject, sequences=len(pos), imu=score_imu,
-                                 full_masked=score_masked, gain=score_imu - score_masked))
 
     rows = []
     for name, probs in predictions.items():
@@ -104,10 +87,6 @@ def evaluate(dev, tof, imu_run, full_run, out_dir):
     out_dir.mkdir(exist_ok=True, parents=True)
     summary.assign(imu_run=imu_run.name, full_run=full_run.name).to_csv(f"{prefix}_summary.csv", index=False)
     metrics.to_csv(f"{prefix}_metrics.csv", index=False)
-    if masked is not None and subjects:
-        by_subject = pd.DataFrame(subjects)
-        by_subject.to_csv(f"{prefix}_masked_subjects.csv", index=False)
-        print(f"IMU wins after masking: {(by_subject.gain > 0).sum()}/{len(by_subject)} subjects")
     oof.to_csv(f"{prefix}_oof.csv")
     np.save(f"{prefix}_oof_probs.npy", routed)
     print(metrics.to_string(index=False))

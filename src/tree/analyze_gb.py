@@ -1,4 +1,4 @@
-"""Check the learning curve and grouped permutation importance of a saved full GB run."""
+"""Grouped permutation importance (IMU / ToF / THM) of a saved full GB run (report Section 5.3.1)."""
 
 import argparse
 import sys
@@ -28,7 +28,7 @@ def analyze(prefix):
     if not oof.loc[dev.index, ["fold", "gesture"]].equals(dev[["fold", "gesture"]]):
         raise ValueError("Fold assignments have changed")
     rng = np.random.default_rng(42)
-    curve, importance = [], []
+    importance = []
     for k in sorted(dev.fold.unique()):
         print(f"Checking fold {k}", flush=True)
         saved = joblib.load(f"{prefix}_fold{k}.joblib")
@@ -39,13 +39,6 @@ def analyze(prefix):
         cols = pd.Index(saved["features"])
         X = data[cols].to_numpy(dtype=np.float32)
         val = (dev.fold == k).to_numpy()
-        for split, idx in [("train", ~val), ("validation", val)]:
-            y = dev.gesture.to_numpy()[idx]
-            for n, pred in enumerate(model.staged_predict(X[idx]), start=1):
-                if n in (25, 50, 100, 150, 200, model.n_iter_):
-                    score = competition_score(y, classes[pred])[0]
-                    curve.append(dict(fold=k, split=split, iteration=n, score=score))
-
         X_val = X[val]
         y_val = dev.gesture.to_numpy()[val]
         original = classes[model.predict(X_val)]
@@ -64,11 +57,8 @@ def analyze(prefix):
                 score = competition_score(y_val, classes[model.predict(shuffled)])[0]
                 importance.append(dict(fold=k, repeat=repeat, group=name, drop=baseline-score))
 
-    curve = pd.DataFrame(curve)
     importance = pd.DataFrame(importance)
-    curve.to_csv(f"{prefix}_curve.csv", index=False)
     importance.to_csv(f"{prefix}_importance.csv", index=False)
-    print(curve.groupby(["iteration", "split"]).score.mean().unstack().round(5))
     print(importance.groupby("group")["drop"].agg(["mean", "min", "max"]).round(5))
 
 

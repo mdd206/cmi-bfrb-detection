@@ -1,4 +1,4 @@
-"""Train and evaluate Logistic Regression on the IMU tabular table (data/processed/imu_tabular.parquet).
+"""Train and evaluate Logistic Regression on the IMU table, optionally with ToF/thermal features.
 
 Same protocol as src/tree/train.py:
 - 5-fold CV on split == "train" (folds/folds.csv), metric from src/metric.py
@@ -113,6 +113,9 @@ def main():
     parser.add_argument("--max-iter", type=int, default=2000)
     # only for the final, chosen config: score the untouched test subjects once
     parser.add_argument("--holdout", action="store_true")
+    parser.add_argument(
+        "--with-tof", action="store_true", help="Add ToF and thermal features from tof_tabular.parquet"
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--name", default="logistic_base")
     cfg = vars(parser.parse_args())
@@ -130,6 +133,13 @@ def main():
     table = pd.read_parquet(ROOT / "data" / "processed" / "imu_tabular.parquet")
     folds = pd.read_csv(ROOT / "folds" / "folds.csv")
     feature_cols = select_features(table.columns.tolist(), cfg["feature_set"])
+    if cfg["with_tof"]:
+        # same join as src/tree/train.py: one row per sequence_id in both tables
+        tof = pd.read_parquet(ROOT / "data" / "processed" / "tof_tabular.parquet")
+        if set(table["sequence_id"]) != set(tof["sequence_id"]):
+            raise ValueError("The IMU and ToF/thermal tables must contain the same sequence_id values")
+        table = table.join(tof.set_index("sequence_id"), on="sequence_id", validate="one_to_one")
+        feature_cols.extend(tof.columns.drop("sequence_id"))
     log.info(f"{cfg} | n_features={len(feature_cols)}")
 
     summary, oof_df, oof_probs, test_probs = run_cv(table, folds, feature_cols, cfg)

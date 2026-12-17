@@ -1,13 +1,14 @@
+"""Row-normalized 18-class confusion matrix from any _oof.csv (sequence_id, fold, gesture, pred).
+
+    python src/plot_confusion.py outputs/imu/<run>_oof.csv --vi
+"""
+
 import argparse
-import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
 from sklearn.metrics import ConfusionMatrixDisplay
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.append(str(ROOT / "src"))
 
 from metric import BFRB_GESTURES
 
