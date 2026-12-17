@@ -2,12 +2,17 @@
 data/
 *.csv
 !folds/folds.csv
-!reports/experiments.csv
 *.parquet
 *.zip
 
+# Reports: only the final report and slides are tracked
+reports/*
+!reports/final_report.pdf
+!reports/final_slide.pptx
+
 # Model outputs
 outputs/
+models/
 *.pt
 *.pth
 *.ckpt
