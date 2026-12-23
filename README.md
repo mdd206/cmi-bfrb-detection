@@ -6,6 +6,7 @@ Dữ liệu từ cuộc thi Kaggle [CMI - Detect Behavior with Sensor Data](http
 
 - Báo cáo: `reports/final_report.pdf`
 - Slide: `reports/final_slide.pptx`
+- Trọng số mô hình: [Google Drive](https://drive.google.com/drive/folders/1RX4eq381ZJXPoa5efZPJ5vvYvocxpWXK?usp=sharing)
 
 ## Kết quả
 
@@ -37,7 +38,7 @@ folds/folds.csv  chia tập test và 5 fold
 notebooks/       phân tích dữ liệu (EDA)
 reports/         báo cáo và slide
 data/            dữ liệu Kaggle (không có trên git)
-models/          trọng số mô hình đã huấn luyện (không có trên git)
+models/          trọng số mô hình đã huấn luyện (tải từ Google Drive)
 ```
 
 ## Cài đặt
@@ -87,7 +88,9 @@ Chạy mô hình học sâu trên GPU sẽ cho điểm lệch nhẹ so với b�
 
 ### 3. Dùng mô hình đã lưu
 
-Không cần huấn luyện lại. Mặc định script chấm điểm trên tập test; thêm `--data` và `--demo` để dự đoán dữ liệu mới. Kết quả lưu vào `outputs/predictions/`.
+Không cần huấn luyện lại: tải trọng số từ [Google Drive](https://drive.google.com/drive/folders/1RX4eq381ZJXPoa5efZPJ5vvYvocxpWXK?usp=sharing) và đặt vào `models/`, giữ nguyên các thư mục con (`models/tree/`, `models/logistic/`, `models/imu/`, `models/multi/`).
+
+Mặc định script chấm điểm trên tập test; thêm `--data` và `--demo` để dự đoán dữ liệu mới. Kết quả lưu vào `outputs/predictions/`.
 
 ```bash
 # Mô hình bảng: --imu-run dùng cho các chuỗi mất toàn bộ ToF và nhiệt
