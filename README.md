@@ -23,6 +23,8 @@ Score là trung bình của F1 nhị phân và F1 macro (Công thức 1.1 trong 
 | IMU + ToF + nhiệt | HistGradientBoosting | 0,8247 | 0,8778 |
 | IMU + ToF + nhiệt | 1D/2D-CNN ba nhánh | **0,8491** | **0,8965** |
 
+CV của LR, RF và HistGradientBoosting bản đủ cảm biến được tính sau khi chuyển các chuỗi mất toàn bộ ToF và nhiệt sang mô hình chỉ IMU (Bảng 5.2 trong báo cáo). Lệnh huấn luyện in ra CV trước bước này: 0,8114, 0,7791 và 0,8213.
+
 ## Cấu trúc thư mục
 
 ```
